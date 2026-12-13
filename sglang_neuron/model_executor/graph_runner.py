@@ -486,6 +486,19 @@ class NeuronModelRuntime:
             if self.sampler_mode not in supported:
                 raise ValueError(f"SGLANG_NEURON_SAMPLER={self.sampler_mode}: this model's execution supports "
                                  f"{tuple(supported)}")
+        # SGLANG_NEURON_MULTI_REQ_PREFILL: the prefill graph's sampled rows (0: one request per prefill forward). The
+        # graph takes each token's request (segment_ids) and samples one row per request, so a model must declare it
+        self.multi_prefill_rows = envs.multi_req_prefill_rows() if self.graphs == "prefill" else 0
+        if self.multi_prefill_rows:
+            blockers = [name for name, on in (
+                ("a model without multi_request_prefill", not getattr(sgl_model, "multi_request_prefill", False)),
+                ("a hybrid sliding-window pool", self.window_pool is not None),
+                ("KV context parallelism", self.kv_cp_size > 1), ("pipeline parallelism", self.pp_active),
+                ("DCP", getattr(self, "dcp", None) is not None)) if on]
+            if blockers:
+                raise ValueError(f"SGLANG_NEURON_MULTI_REQ_PREFILL=1 is not served with {', '.join(blockers)}")
+            logger.info("[neuron] multi-request prefill: up to %d requests per prefill forward",
+                        self.multi_prefill_rows)
         self._init_decode_token_io()
         from sglang_neuron.model_executor import async_execution
 
@@ -717,7 +730,9 @@ class NeuronModelRuntime:
 
             group = sgl_ps.get_tp_group().cpu_group
         for kind, bucket, context in shapes:
-            logger.info("[neuron] warm %s bucket=%d%s", kind, bucket, f" context={context}" if context else "")
+            logger.info("[neuron] warm %s bucket=%d%s%s", kind, bucket, f" context={context}" if context else "",
+                        f" multi-request rows={self.multi_prefill_rows}" if kind == "prefill" and self.multi_prefill_rows
+                        else "")
             kwargs = self._synthetic_inputs(kind, bucket, context)
             # torch-neuronx compiles the shape's graph at this call; its executors' NEFFs belong to the shape
             with stack.compile_scope(self.compiler_args), \
@@ -1002,7 +1017,8 @@ class NeuronModelRuntime:
         token_width = (self.decode_token_width or bucket) if not md.is_prefill else bucket
         device_token_ids = token_control = None
         if md.is_prefill:
-            assert bs_real == 1, "Neuron prefill runs one request per forward"
+            rows = self.multi_prefill_rows
+            assert bs_real == 1 or rows, "Neuron prefill runs one request per forward"
             T = bucket
             n = md.num_tokens
             input_ids = torch.zeros(T, dtype=torch.int32)
@@ -1016,6 +1032,7 @@ class NeuronModelRuntime:
                 max_blocks += self.buckets.prefill_token_buckets[-1] // self.block_size
             block_table = torch.full((1, max_blocks), -1, dtype=torch.int32)
             w = min(md.block_table.shape[1], max_blocks)
+            # a packed forward keeps the first request's table: every request is fresh (no prior), so no row reads it
             block_table[0, :w] = md.block_table[0, :w]
             cached = md.cached_seq_len
             assert cached % self.block_size == 0, (cached, self.block_size)
@@ -1029,6 +1046,24 @@ class NeuronModelRuntime:
             sampling_positions = torch.tensor([n - 1], dtype=torch.long)
             padded_reqs = 1
             max_query_len = T
+            segment_ids = None
+            if rows:
+                # SGLANG_NEURON_MULTI_REQ_PREFILL: the requests' tokens back to back, request r's tokens segment r and
+                # the padding segment `rows`; one sampled row per request at its last token (padding rows: the last
+                # token of the bucket). A forward of several requests holds whole fresh prompts only (the scheduler's
+                # _joins_multi_request_prefill), so each request's new tokens are its whole sequence
+                if bs_real > rows:
+                    raise RuntimeError(f"a prefill of {bs_real} requests exceeds SGLANG_NEURON_MULTI_REQ_PREFILL_ROWS "
+                                       f"{rows}")
+                lens = md.seq_lens[:bs_real].to(torch.long) if bs_real > 1 else torch.tensor([n], dtype=torch.long)
+                if bs_real > 1 and (cached or int(lens.sum()) != n):
+                    raise RuntimeError(f"a packed prefill takes whole fresh prompts: {lens.tolist()} tokens for {n} "
+                                       f"new, {cached} cached")
+                segment_ids = torch.full((T,), rows, dtype=torch.int32)
+                segment_ids[:n] = torch.repeat_interleave(torch.arange(bs_real, dtype=torch.int32), lens)
+                sampling_positions = torch.full((rows,), T - 1, dtype=torch.long)
+                sampling_positions[:bs_real] = torch.cumsum(lens, 0) - 1
+                padded_reqs = rows
         else:
             B = bucket
             n = bs_real
@@ -1065,6 +1100,8 @@ class NeuronModelRuntime:
         hosts = [slot_mapping, positions] + ([input_ids] if device_token_ids is None else [])
         if md.is_prefill:
             hosts += [block_table, torch.tensor([[cached]], dtype=torch.int32), sampling_positions]
+            if segment_ids is not None:
+                hosts.insert(len(hosts) - 3, segment_ids)
         # hybrid layout: the sliding layers write the window pool's slots, and a prefill's read its pages through the
         # whole table (a decode's trimmed window table is staged below)
         window_hosts = []
@@ -1081,6 +1118,7 @@ class NeuronModelRuntime:
         input_ids_d = uploaded[2] if device_token_ids is None else device_token_ids
         if md.is_prefill:
             block_table_d, cached_t, sampling_positions_d = uploaded[-3:]
+            segment_ids_d = uploaded[-4] if segment_ids is not None else None
         else:
             block_table_d = self._staged("bt", block_table, dev)
             if self._decode_cached_zero is None:
@@ -1098,6 +1136,8 @@ class NeuronModelRuntime:
         }
         if bounds is not None:
             full_md.update(dcp_kv_end=dcp_d[("full", "end")], dcp_active_owner=dcp_d[("full", "owner")])
+        if md.is_prefill and segment_ids is not None:
+            full_md["segment_ids"] = segment_ids_d
         window_md: Dict[object, dict] = {}
         # the segmented prefill kernel masks a window over the untrimmed table, so a prefill's sliding layers read the
         # full layers' table, or on the hybrid layout the window pool's; a decode's read a table trimmed to the window
@@ -1173,7 +1213,7 @@ class NeuronModelRuntime:
         if self.sampler_mode == "topk_topp":
             bounds = torch.tensor([[float(TOP_K_ALL), 1.0, 0.0]], dtype=torch.float32).repeat(rows, 1)
         if n > 0 and temperatures is not None:
-            real = 1 if md.is_prefill else n
+            real = (md.batch_size if self.multi_prefill_rows else 1) if md.is_prefill else n
             tt = temperatures.to("cpu", torch.float32).reshape(-1)
             if tt.numel() < real:
                 raise RuntimeError(f"sampling temperatures cover {tt.numel()} of {real} rows")
@@ -1281,6 +1321,8 @@ class NeuronModelRuntime:
         if self.async_execution and (
             n_real == out["token_ids"].shape[0]
             or (fixed_tokens or host_ids) and 0 < n_real <= out["token_ids"].shape[0]
+            # a packed prefill's real rows lead its sampled rows (SGLANG_NEURON_MULTI_REQ_PREFILL)
+            or phase == "prefill" and self.multi_prefill_rows and 0 < n_real <= out["token_ids"].shape[0]
             or self.async_idle_completion and phase == "decode" and n_real == 0
         ):
             from sglang_neuron.model_executor.async_execution import PendingSample, mark_pending
@@ -1366,7 +1408,7 @@ class NeuronModelRuntime:
             if pp_proxy is not None:
                 raise RuntimeError("a pipeline boundary reached a runtime that is not a pipeline stage")
             kwargs = self.build_model_inputs(md, token_ids=token_ids, bucket=bucket, **self._sampling_kwargs(fb))
-            return self._run(kwargs, n_real=1, phase="prefill")
+            return self._run(kwargs, n_real=md.batch_size if self.multi_prefill_rows else 1, phase="prefill")
         fingerprint = pp_batch_fingerprint(md, token_ids, getattr(fb, "rids", None))
         try:
             kwargs = self.build_model_inputs(md, token_ids=token_ids, bucket=bucket, **self._sampling_kwargs(fb))

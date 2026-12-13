@@ -82,3 +82,19 @@ def deepseek_v2_max_context(default: int, environ=os.environ) -> int:
     if not raw.strip().isdigit() or int(raw) <= 0:
         raise ValueError(f"SGLANG_NEURON_DSV2_MAX_CONTEXT={raw!r}: set a positive token count, or leave it unset")
     return int(raw)
+
+
+def multi_req_prefill_rows(environ=os.environ) -> int:
+    """SGLANG_NEURON_MULTI_REQ_PREFILL=1: a prefill forward carries up to SGLANG_NEURON_MULTI_REQ_PREFILL_ROWS (default
+    16) whole fresh prompts (no cached prefix, none chunked) packed back to back into the chunk's token bucket, each
+    attending only to its own tokens (models that declare ``multi_request_prefill``). Returns the row count, 0 when off
+    (the default: one request per prefill forward)."""
+    raw = (environ.get("SGLANG_NEURON_MULTI_REQ_PREFILL") or "0").strip()
+    if raw not in ("0", "1"):
+        raise ValueError(f"SGLANG_NEURON_MULTI_REQ_PREFILL={raw!r}: set 1 or 0, or leave it unset")
+    if raw == "0":
+        return 0
+    rows = (environ.get("SGLANG_NEURON_MULTI_REQ_PREFILL_ROWS") or "16").strip()
+    if not rows.isdigit() or int(rows) < 1:
+        raise ValueError(f"SGLANG_NEURON_MULTI_REQ_PREFILL_ROWS={rows!r}: set a positive row count, or leave it unset")
+    return int(rows)

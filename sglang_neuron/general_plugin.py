@@ -869,19 +869,39 @@ def _note_chunked_request(original_fn, self, req, *args, **kwargs):
 
 def _one_request_per_prefill(original_fn, self, req, has_chunked_req, *args, **kwargs):
     """A prefill forward runs one request: the adder stops after the first, and admits nothing beside a chunked
-    request."""
+    request. Under SGLANG_NEURON_MULTI_REQ_PREFILL whole fresh prompts join the first (_joins_multi_request_prefill)."""
     from sglang.srt.managers.schedule_policy import AddReqResult
 
-    if self.can_run_list or has_chunked_req:
+    if has_chunked_req:
+        return AddReqResult.OTHER
+    if self.can_run_list and not _joins_multi_request_prefill(self, req):
         return AddReqResult.OTHER
     return original_fn(self, req, has_chunked_req, *args, **kwargs)
+
+
+def _joins_multi_request_prefill(adder, req) -> bool:
+    """SGLANG_NEURON_MULTI_REQ_PREFILL: whether ``req`` may join the pass's requests in one packed prefill forward. Only
+    whole fresh prompts pack: every request admitted so far, and this one, has no cached prefix, none was cut to a
+    chunk, the pass holds fewer than the flag's rows, and this prompt fits the pass's remaining chunk budget whole, so
+    upstream's admission never truncates it."""
+    from sglang_neuron.envs import multi_req_prefill_rows
+
+    rows = multi_req_prefill_rows()
+    if not rows or len(adder.can_run_list) >= rows or adder.new_chunked_req is not None:
+        return False
+    if req.prefix_len or any(r.prefix_len for r in adder.can_run_list):
+        return False
+    budget = adder.rem_chunk_tokens
+    return budget is not None and len(req.full_untruncated_fill_ids) <= budget
 
 
 def _preempt_only_for_an_admitted_request(original_fn, self, req, *args, **kwargs):
     """Preempt only for a request _one_request_per_prefill will admit: the pass's first, with no chunked request in
     the pass. Priority preemption frees running requests' KV, and the scheduler requeues them either way, so
     preempting for a request the pass then refuses would only make those requests recompute their prefill."""
-    if self.can_run_list or getattr(self, "carries_chunked_req", False):
+    if getattr(self, "carries_chunked_req", False):
+        return False
+    if self.can_run_list and not _joins_multi_request_prefill(self, req):
         return False
     return original_fn(self, req, *args, **kwargs)
 

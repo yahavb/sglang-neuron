@@ -143,8 +143,9 @@ class Attention(nn.Module):
         return neuron_collectives.all_reduce(self.attn_tp_group, out)
 
     def forward(self, x, positions, cos, sin, md):
-        """``x`` [T, H] of B rows of S tokens each: a prefill is one request's chunk (B 1), a decode one token a row
-        (S 1). Returns this layer's attention output, all-reduced over the attention TP."""
+        """``x`` [T, H] of B rows of S tokens each: a prefill is one request's chunk (B 1), or under
+        SGLANG_NEURON_MULTI_REQ_PREFILL several fresh requests packed into the row (``segment_ids``), a decode one token
+        a row (S 1). Returns this layer's attention output, all-reduced over the attention TP."""
         block_table = md["block_table_tensor"]
         bs = md["block_size"]
         B, nblk = block_table.shape
@@ -196,6 +197,12 @@ class Attention(nn.Module):
         # causal among the new tokens by index, not position: the runtime pads a chunk at its end
         idx = torch.arange(S, device=x.device)
         new_ok = (idx.view(1, 1, S) <= idx.view(1, S, 1)).expand(B, S, S)
+        segments = md.get("segment_ids")
+        if segments is not None:
+            # SGLANG_NEURON_MULTI_REQ_PREFILL: a packed prefill (B 1) of several fresh requests back to back; a token
+            # attends only to its own request's tokens
+            seg = segments.view(1, S)
+            new_ok = new_ok & (seg.view(1, 1, S) == seg.view(1, S, 1))
         if self.sliding_window is not None:
             prior_ok = prior_ok & (slot_pos > pos - self.sliding_window)
             new_ok = new_ok & (new_pos > pos - self.sliding_window)

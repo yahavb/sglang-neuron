@@ -35,6 +35,9 @@ class MuseGlimmerForConditionalGeneration(ModelHost):
     # the prefill attention is the graph's own (plain PyTorch), not the segmented kernel, and runs whole chunks
     segmented_prefill = False
     prefill_ladder = False
+    # SGLANG_NEURON_MULTI_REQ_PREFILL: the prefill attention masks by the runtime's segment_ids, so one forward may carry
+    # several fresh prompts back to back
+    multi_request_prefill = True
 
     def __init__(self, config, quant_config=None, prefix: str = "", **kwargs):
         if not getattr(config, "language_model_only", False):
