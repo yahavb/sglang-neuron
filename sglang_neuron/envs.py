@@ -100,6 +100,22 @@ def multi_req_prefill_rows(environ=os.environ) -> int:
     return int(rows)
 
 
+def warm_skip(environ=os.environ) -> list:
+    """SGLANG_NEURON_WARM_SKIP (a comma list of graph shapes as kind:bucket[:context], e.g. "decode:40:4096,prefill:1024"):
+    shapes the start-up warm-up leaves out. Serving runs under fail_on_recompile, so a skipped shape a step later needs
+    fails that step loudly instead of compiling; list only shapes the workload never reaches (a decode context above
+    every request's length, the non-fresh prefill when no prompt is ever split across chunks). Unset: warm every shape."""
+    raw = (environ.get("SGLANG_NEURON_WARM_SKIP") or "").strip()
+    out = []
+    for part in filter(None, (p.strip() for p in raw.split(","))):
+        bits = part.split(":")
+        if len(bits) not in (2, 3) or not all(b.isdigit() for b in bits[1:]):
+            raise ValueError(f"SGLANG_NEURON_WARM_SKIP={raw!r}: set a comma list of kind:bucket[:context], or leave it "
+                             "unset")
+        out.append((bits[0], int(bits[1]), int(bits[2]) if len(bits) == 3 else None))
+    return out
+
+
 def decode_contexts(environ=os.environ) -> list:
     """SGLANG_NEURON_DECODE_CONTEXTS (a comma list of token counts, e.g. "512,1024"): decode graphs over these shorter
     contexts beside the whole one (--context-length), each rounded up to whole LNC x P_MAX tiles; a decode step takes

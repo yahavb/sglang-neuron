@@ -713,6 +713,16 @@ class NeuronModelRuntime:
                 shapes += [("prefill_fresh", tb, None) for tb in self.buckets.prefill_token_buckets]
         else:
             shapes += [("decode", bs, c) for bs in self.buckets.num_seqs_buckets for c in self.buckets.decode_contexts]
+        # SGLANG_NEURON_WARM_SKIP: shapes the workload never reaches (envs.warm_skip)
+        from sglang_neuron import envs as _envs
+
+        skip = _envs.warm_skip()
+        if skip:
+            kept = [s for s in shapes if (s[0], s[1], s[2]) not in skip and (s[0], s[1], None) not in skip]
+            if len(kept) != len(shapes):
+                logger.info("[neuron] warm-up skips %s (SGLANG_NEURON_WARM_SKIP)",
+                            ", ".join(f"{k}:{b}" + (f":{c}" if c else "") for k, b, c in shapes if (k, b, c) not in kept))
+            shapes = kept
         return shapes
 
     def warmup_all(self):
