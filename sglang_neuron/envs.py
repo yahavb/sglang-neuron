@@ -98,3 +98,42 @@ def multi_req_prefill_rows(environ=os.environ) -> int:
     if not rows.isdigit() or int(rows) < 1:
         raise ValueError(f"SGLANG_NEURON_MULTI_REQ_PREFILL_ROWS={rows!r}: set a positive row count, or leave it unset")
     return int(rows)
+
+
+def decode_contexts(environ=os.environ) -> list:
+    """SGLANG_NEURON_DECODE_CONTEXTS (a comma list of token counts, e.g. "512,1024"): decode graphs over these shorter
+    contexts beside the whole one (--context-length), each rounded up to whole LNC x P_MAX tiles; a decode step takes
+    the smallest that holds its longest row, so a batch of short rows reads (and masks) a short table instead of the
+    whole context. Every listed context costs one more decode graph per batch bucket. Unset: the model's own rule (the
+    whole context, or its quarter and half for models with decode_context_ladder)."""
+    raw = (environ.get("SGLANG_NEURON_DECODE_CONTEXTS") or "").strip()
+    if not raw:
+        return []
+    out = []
+    for part in raw.split(","):
+        part = part.strip()
+        if not part.isdigit() or int(part) <= 0:
+            raise ValueError(f"SGLANG_NEURON_DECODE_CONTEXTS={raw!r}: set a comma list of positive token counts, or "
+                             f"leave it unset")
+        out.append(int(part))
+    return out
+
+
+def fresh_prefill_table(environ=os.environ) -> bool:
+    """SGLANG_NEURON_FRESH_PREFILL_TABLE=1: a prefill forward with no cached prefix (every packed forward under
+    SGLANG_NEURON_MULTI_REQ_PREFILL, and a prompt's first chunk) runs a graph whose block table is one page instead of the
+    whole context's: its attention gathers and masks no empty prior. A prefill with a cached prefix
+    keeps the whole table. One more prefill graph per token bucket. Models that declare multi_request_prefill only."""
+    raw = (environ.get("SGLANG_NEURON_FRESH_PREFILL_TABLE") or "0").strip()
+    if raw not in ("0", "1"):
+        raise ValueError(f"SGLANG_NEURON_FRESH_PREFILL_TABLE={raw!r}: set 1 or 0, or leave it unset")
+    return raw == "1"
+
+
+def fresh_prefill_pages(environ=os.environ) -> int:
+    """SGLANG_NEURON_FRESH_PREFILL_PAGES (default 1): the table width, in pages, of SGLANG_NEURON_FRESH_PREFILL_TABLE's
+    graph. A wider table only adds masked prior slots; the attention's summation order follows the width."""
+    raw = (environ.get("SGLANG_NEURON_FRESH_PREFILL_PAGES") or "1").strip()
+    if not raw.isdigit() or int(raw) < 1:
+        raise ValueError(f"SGLANG_NEURON_FRESH_PREFILL_PAGES={raw!r}: set a positive page count, or leave it unset")
+    return int(raw)

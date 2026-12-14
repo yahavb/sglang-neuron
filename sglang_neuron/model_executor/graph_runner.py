@@ -167,7 +167,8 @@ class BucketConfig:
     def build(cls, *, block_size: int, max_model_len: int, attn_tp_size: int, max_running_requests: int,
               chunked_prefill_size: int, prefill: bool, decode_batch_sizes=None, prefill_token_counts=None,
               prefill_ladder: bool = True, decode_context_ladder: bool = False,
-              kv_shards: int = 1, dcp_context_rule: Optional[Callable] = None) -> "BucketConfig":
+              kv_shards: int = 1, dcp_context_rule: Optional[Callable] = None,
+              extra_decode_contexts=()) -> "BucketConfig":
         """The buckets of a launch, from its flags. A prefill runs a graph of the chunk (--chunked-prefill-size) and
         one of each smaller token count SGLang's --cuda-graph-bs-prefill lists, or without it of each smaller KV
         segment tile the attention TP splits, so the last piece of a prompt runs the smallest that holds it. A model
@@ -176,12 +177,15 @@ class BucketConfig:
         batch, and one of the per-DP batch itself, each over the whole context (--context-length), and with
         ``decode_context_ladder`` also over its quarter and its half. A disaggregated decode (``prefill`` false) has no
         prefill bucket. Under DCP (``kv_shards`` above 1) each context becomes its DCP decode context, by the decode
-        kernel's rule (``dcp_context_rule``, default decode_context_parallel.decode_context)."""
+        kernel's rule (``dcp_context_rule``, default decode_context_parallel.decode_context). ``extra_decode_contexts``
+        (SGLANG_NEURON_DECODE_CONTEXTS) adds shorter decode contexts, each rounded up to whole tiles."""
         from sglang_neuron.utils.bucket_utils import SUPPORTED_KV_SEGMENT_SIZES
 
         tile = _lnc_degree() * P_MAX
         max_model_len = _round_up(max_model_len, tile)
-        contexts = sorted({_round_up(max_model_len // q, tile) for q in ((4, 2, 1) if decode_context_ladder else (1,))})
+        contexts = sorted({_round_up(max_model_len // q, tile) for q in ((4, 2, 1) if decode_context_ladder else (1,))}
+                          | {_round_up(int(c), tile) for c in extra_decode_contexts
+                             if _round_up(int(c), tile) < max_model_len})
         if kv_shards > 1:
             from sglang_neuron.distributed.decode_context_parallel import decode_context
 
@@ -408,6 +412,8 @@ class NeuronModelRuntime:
             decode_context_ladder=sgl_model.decode_context_ladder and not self.dp_lockstep,
             kv_shards=1 if self.dcp is None else self.dcp.size,
             dcp_context_rule=None if self.dcp is None else self.dcp_decode_context,
+            # SGLANG_NEURON_DECODE_CONTEXTS: shorter decode contexts (not under a lockstep decode, as the ladder)
+            extra_decode_contexts=() if self.dp_lockstep else envs.decode_contexts(),
         )
         if self.dcp is not None and role != "prefill":
             # the decode kernel's DCP batch tile; a DCP prefill role runs no decode graph
@@ -472,6 +478,11 @@ class NeuronModelRuntime:
         # (--radix-cache-backend neuron-chunk) only has priors that are multiples of T, so it needs no extra columns.
         self.prefill_table_pad = bool(chunk_grid and self.graphs == "prefill"
                                       and not serving_policy.current().chunk_keyed_tree)
+        # SGLANG_NEURON_FRESH_PREFILL_TABLE: a prefill with no cached prefix runs a graph whose table is one page, as
+        # the prior it would read is empty (models whose prefill reads the prior only through the
+        # table: those that declare multi_request_prefill)
+        self.fresh_prefill_table = bool(self.graphs == "prefill" and envs.fresh_prefill_table()
+                                        and getattr(sgl_model, "multi_request_prefill", False))
         # an idle DP rank's decode dummy completes through SGLang's result queue like a real decode step, on an
         # asynchronous DP-lockstep decode role
         self.async_idle_completion = bool(
@@ -698,6 +709,8 @@ class NeuronModelRuntime:
         shapes = []
         if self.graphs == "prefill":
             shapes += [("prefill", tb, None) for tb in self.buckets.prefill_token_buckets]
+            if getattr(self, "fresh_prefill_table", False):
+                shapes += [("prefill_fresh", tb, None) for tb in self.buckets.prefill_token_buckets]
         else:
             shapes += [("decode", bs, c) for bs in self.buckets.num_seqs_buckets for c in self.buckets.decode_contexts]
         return shapes
@@ -774,8 +787,9 @@ class NeuronModelRuntime:
     def _synthetic_inputs(self, kind: str, bucket: int, context: Optional[int] = None) -> dict:
         """Warm-up and idle-rank dummy inputs. KV writes land only in SGLang's reserved page 0 (slot 0) and reads only
         touch block 0, so a dummy never disturbs live requests."""
-        if kind == "prefill":
+        if kind in ("prefill", "prefill_fresh"):
             T = bucket
+            fresh = {"fresh_table": kind == "prefill_fresh"} if getattr(self, "fresh_prefill_table", False) else {}
             # the table of the warmed context bucket (the server's longest context by default): a wider one would hold
             # more pages than that bucket's graph takes
             md = NeuronForwardMetadata(
@@ -787,9 +801,10 @@ class NeuronModelRuntime:
                 cached_seq_len=0,
             )
             # a runtime of prefill context buckets (_warm_shapes' third field) warms each; None is the server's own
-            out = (self.build_model_inputs(md, token_ids=torch.ones(T, dtype=torch.int32), bucket=T) if context is None
+            out = (self.build_model_inputs(md, token_ids=torch.ones(T, dtype=torch.int32), bucket=T, **fresh)
+                   if context is None
                    else self.build_model_inputs(md, token_ids=torch.ones(T, dtype=torch.int32), bucket=T,
-                                                context=context))
+                                                context=context, **fresh))
             if getattr(self, "pp_active", False):
                 # a stage's boundary stand-ins: zeros in, and slots of the seam's shape out, so the warm-up compiles
                 # the served graph and never writes a slot a send may be reading
@@ -1006,10 +1021,12 @@ class NeuronModelRuntime:
         self, md: NeuronForwardMetadata, token_ids: torch.Tensor, bucket: int,
         temperatures: Optional[torch.Tensor] = None, token_plan=None,
         seeds: Optional[torch.Tensor] = None, filters: Optional[torch.Tensor] = None, *,
-        context: Optional[int] = None,
+        context: Optional[int] = None, fresh_table: Optional[bool] = None,
     ) -> dict:
         """Pad exact SGLang metadata to a compiled bucket, a decode's table to its ``context`` (by default the whole
-        context), and build the graph's device kwargs."""
+        context), and build the graph's device kwargs. ``fresh_table`` (SGLANG_NEURON_FRESH_PREFILL_TABLE) forces a
+        prefill's table to one page (True) or the whole context (False); None: one page when the prefill has no cached
+        prefix."""
         from sglang_neuron.backend.device_io import upload, upload_many
         from sglang_neuron.mem_cache import hybrid_swa
 
@@ -1027,9 +1044,16 @@ class NeuronModelRuntime:
             positions[:n] = md.positions
             slot_mapping = torch.zeros(T, dtype=torch.long)
             slot_mapping[:n] = md.slot_mapping
-            max_blocks = self.buckets.max_blocks()
-            if self.prefill_table_pad:
-                max_blocks += self.buckets.prefill_token_buckets[-1] // self.block_size
+            if fresh_table is None:
+                fresh_table = getattr(self, "fresh_prefill_table", False) and int(md.cached_seq_len) == 0
+            if fresh_table:
+                # no prior to read: a table of SGLANG_NEURON_FRESH_PREFILL_PAGES pages (default one; the models that
+                # take it read the prior only through the table and write the chunk's K/V by slot_mapping)
+                max_blocks = envs.fresh_prefill_pages()
+            else:
+                max_blocks = self.buckets.max_blocks()
+                if self.prefill_table_pad:
+                    max_blocks += self.buckets.prefill_token_buckets[-1] // self.block_size
             block_table = torch.full((1, max_blocks), -1, dtype=torch.int32)
             w = min(md.block_table.shape[1], max_blocks)
             # a packed forward keeps the first request's table: every request is fresh (no prior), so no row reads it
