@@ -206,8 +206,10 @@ MODELS = {
     "Qwen3ForCausalLM": ModelSpec(package="sglang_neuron.models.qwen3", kv_cache_dtypes=("auto", "bf16", "bfloat16")),
     "Glm4ForCausalLM": ModelSpec(package="sglang_neuron.models.glm4", kv_cache_dtypes=("auto", "bf16", "bfloat16")),
     # text only (--language-model-only); its sliding layers keep one KV pool with the full layers
+    # MUSE_GLIMMER_LOGICAL_NC (1 or 2, default 2): the logical-core degree, to A/B TP=16 at LNC1 against TP=8 at LNC2
     "MuseGlimmerForConditionalGeneration": ModelSpec(package="sglang_neuron.models.muse_glimmer",
-                                                     kv_cache_dtypes=("auto", "bf16", "bfloat16")),
+                                                     kv_cache_dtypes=("auto", "bf16", "bfloat16"),
+                                                     logical_nc=int(os.environ.get("MUSE_GLIMMER_LOGICAL_NC", "2"))),
     "Qwen3MoeForCausalLM": ModelSpec(package="sglang_neuron.models.qwen3_moe",
                                      kv_cache_dtypes=("auto", "bf16", "bfloat16")),
     # the paged giga prefill writes each forward's final GDN state into SGLang's tracking slot, so the chunk-keyed tree
