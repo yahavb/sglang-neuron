@@ -81,6 +81,16 @@ class MuseGlimmerForConditionalGeneration(ModelHost):
             else:
                 args = args + [_HLO2TENSORIZER_ARG + " ".join(hlo)]
             logger.info("%s %s compiler arguments: %s", self.name, phase, args)
+        # MUSE_GLIMMER_EXTRA_BACKEND_OPTS (space-separated, the decode graph only): extra backend options, appended
+        # to the one --internal-backend-options argument (a second such argument would replace the first)
+        backend = os.environ.get("MUSE_GLIMMER_EXTRA_BACKEND_OPTS", "").split()
+        if backend and phase == "decode":
+            key = "--internal-backend-options="
+            if any(a.startswith(key) for a in args):
+                args = [a + " " + " ".join(backend) if a.startswith(key) else a for a in args]
+            else:
+                args = args + [key + " ".join(backend)]
+            logger.info("%s %s compiler arguments: %s", self.name, phase, args)
         return args
 
     def build_graph(self, phase: str, config) -> nn.Module:
