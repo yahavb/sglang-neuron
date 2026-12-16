@@ -71,6 +71,14 @@ TKG_QKV_OUTSIDE = os.environ.get("MUSE_GLIMMER_TKG_QKV_OUTSIDE", "0") == "1"
 # held as two [H, I / tp] parameters (both graphs; the prefill's two torch matmuls compute the same columns). Not
 # bit-exact: the kernel accumulates in its own order. Off: one fused gate_up matmul in torch.
 TKG_MLP = os.environ.get("MUSE_GLIMMER_TKG_MLP", "0") == "1"
+# MUSE_GLIMMER_TKG_FULL_MASK=1 (with TKG_ATTN): the decode mask built once a step in torch and shared by every layer
+# (slot j of the row's table is read when j < position; the last slot is the active token, as the kernel places it),
+# instead of each layer's kernel generating it from pos_ids. No dynamic early exit (max_context_len needs pos_ids).
+# Exact for sliding layers only while the context fits the window (start clamps to 0): checked below. Forces the
+# kernel's default (no QK-swap) layout, which the pre-built [S_ctx, B, q_heads, 1] mask uses.
+TKG_FULL_MASK = os.environ.get("MUSE_GLIMMER_TKG_FULL_MASK", "0") == "1"
+if TKG_FULL_MASK:
+    os.environ["NKILIB_EXPERIMENTAL_ATTN_TKG_NO_SWAP"] = "1"
 # MUSE_GLIMMER_SPLIT_MLP=1: gate and up as two [H, I / tp] torch matmuls (two weight streams) instead of one fused
 # gate_up matmul; the same columns, so the same values up to the matmul tiling.
 SPLIT_MLP = os.environ.get("MUSE_GLIMMER_SPLIT_MLP", "0") == "1"
@@ -146,7 +154,7 @@ class Attention(nn.Module):
         self.k_cache = None
         self.v_cache = None
 
-    def tkg(self, x, cos_half, sin_half, inputs, swa_start):
+    def tkg(self, x, cos_half, sin_half, inputs, swa_start, full_mask=None):
         """MUSE_GLIMMER_TKG_ATTN: one decode step (one token a row) of this layer through nkilib attention_block_tkg;
         returns the layer's attention output, all-reduced over the attention TP."""
         from sglang_neuron.backend.stack import wrap_nki
@@ -166,9 +174,11 @@ class Attention(nn.Module):
         out, _, _ = wrap_nki(_tkg_attention)[get_logical_nc_config()](
             X, W, ones, ones, self.eps,
             cos_half if rope else None, sin_half if rope else None,
-            inputs.table.view(B, -1), self.k_cache, self.v_cache, inputs.active_mask, inputs.update_idx,
-            inputs.pos_ids, inputs.max_context, float(self.q_scale),
-            swa_start if self.sliding_window is not None else None)
+            inputs.table.view(B, -1), self.k_cache, self.v_cache,
+            full_mask if full_mask is not None else inputs.active_mask, inputs.update_idx,
+            None if full_mask is not None else inputs.pos_ids, None if full_mask is not None else inputs.max_context,
+            float(self.q_scale),
+            swa_start if self.sliding_window is not None and full_mask is None else None)
         attn = out.reshape(B, nq, D).reshape(B, nq * D).to(DTYPE)  # [B, q_heads, d_head, 1] -> [B, nq * D]
         out = (attn * _sigmoid(x @ self.gate_weight)) @ self.o_weight
         return neuron_collectives.all_reduce(self.attn_tp_group, out)
@@ -455,9 +465,18 @@ class MuseGlimmerGraph(nn.Module):
             sin_h = sin[:, :half].t().unsqueeze(-1).contiguous()
             window = self.config.sliding_window
             swa_start = torch.clamp(inputs.pos_ids - (window - 1), min=0.0)
+            full_mask = None
+            if TKG_FULL_MASK:
+                B = inputs.pos_ids.shape[0]
+                S = inputs.table.view(B, -1).shape[-1] * fmd["block_size"]
+                if S > window:
+                    raise ValueError(f"MUSE_GLIMMER_TKG_FULL_MASK: a {S}-token decode context exceeds the {window}-token window")
+                j = torch.arange(S, device=h.device, dtype=torch.float32).view(1, S)
+                m = (j < inputs.pos_ids) | (j == S - 1)  # [B, S]
+                full_mask = m.t().reshape(S, B, 1, 1).expand(S, B, a0.num_heads, 1).to(torch.uint8).contiguous()
             for layer in self.layers:
                 a = layer.self_attn
-                h = h + layer.post_attention_layernorm(a.tkg(layer.input_layernorm(h), cos_h, sin_h, inputs, swa_start))
+                h = h + layer.post_attention_layernorm(a.tkg(layer.input_layernorm(h), cos_h, sin_h, inputs, swa_start, full_mask))
                 h = h + layer.post_feedforward_layernorm(layer.mlp(layer.pre_feedforward_layernorm(h)))
             h = self.norm(h.index_select(0, sampling_positions))
             logits = self.lm_head(h)
