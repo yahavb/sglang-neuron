@@ -500,7 +500,7 @@ class MuseGlimmerGraph(nn.Module):
             for n in ("input_layernorm", "post_attention_layernorm", "pre_feedforward_layernorm",
                       "post_feedforward_layernorm"):
                 m[f"{d}.{n}.weight"] = f"{s}.{n}.weight"
-            if TKG_MLP:
+            if TKG_MLP or SPLIT_MLP:
                 m[f"{d}.mlp.gate_weight"] = f"{s}.mlp.gate_proj.weight"
                 m[f"{d}.mlp.up_weight"] = f"{s}.mlp.up_proj.weight"
             else:
