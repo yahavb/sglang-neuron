@@ -71,6 +71,9 @@ TKG_QKV_OUTSIDE = os.environ.get("MUSE_GLIMMER_TKG_QKV_OUTSIDE", "0") == "1"
 # held as two [H, I / tp] parameters (both graphs; the prefill's two torch matmuls compute the same columns). Not
 # bit-exact: the kernel accumulates in its own order. Off: one fused gate_up matmul in torch.
 TKG_MLP = os.environ.get("MUSE_GLIMMER_TKG_MLP", "0") == "1"
+# MUSE_GLIMMER_SPLIT_MLP=1: gate and up as two [H, I / tp] torch matmuls (two weight streams) instead of one fused
+# gate_up matmul; the same columns, so the same values up to the matmul tiling.
+SPLIT_MLP = os.environ.get("MUSE_GLIMMER_SPLIT_MLP", "0") == "1"
 # the decoder's prefix in the multimodal checkpoint (HF MuseGlimmerForConditionalGeneration)
 SRC = "model.language_model"
 
@@ -349,7 +352,7 @@ class MLP(nn.Module):
         if config.intermediate_size % tp:
             raise ValueError(f"an intermediate size of {config.intermediate_size} does not shard over {tp} ranks")
         rows = config.intermediate_size // tp
-        self.split = TKG_MLP
+        self.split = TKG_MLP or SPLIT_MLP
         # the decode graph's nkilib MLP (MUSE_GLIMMER_TKG_MLP; set by the graph)
         self.tkg_decode = False
         if self.split:
