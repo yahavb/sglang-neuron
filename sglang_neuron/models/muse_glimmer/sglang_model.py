@@ -65,6 +65,11 @@ class MuseGlimmerForConditionalGeneration(ModelHost):
         if model_type:
             args = [a for a in args if not a.startswith("--model-type")] + [f"--model-type={model_type}"]
             logger.info("%s %s compiler arguments: %s", self.name, phase, args)
+        # MUSE_GLIMMER_EXTRA_CC_ARGS (space-separated, the decode graph only): extra compiler arguments to A/B
+        extra = os.environ.get("MUSE_GLIMMER_EXTRA_CC_ARGS", "").split()
+        if extra and phase == "decode":
+            args = args + extra
+            logger.info("%s %s compiler arguments: %s", self.name, phase, args)
         return args
 
     def build_graph(self, phase: str, config) -> nn.Module:
