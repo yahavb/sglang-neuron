@@ -85,6 +85,11 @@ SPLIT_MLP = os.environ.get("MUSE_GLIMMER_SPLIT_MLP", "0") == "1"
 # MUSE_GLIMMER_NORM_PRESCALE=1: the centered norms' scale 1 + w computed once at load (fp32) instead of every step.
 # Exact: the same fp32 value.
 NORM_PRESCALE = os.environ.get("MUSE_GLIMMER_NORM_PRESCALE", "0") == "1"
+# MUSE_GLIMMER_MY_MLP=1: the MLP weights in a per-core layout (each LNC=2 core's half of I / tp padded with zero
+# columns to a multiple of 128, mlp_kernel.py); a one-token decode runs the MLP as one NKI kernel over the two cores,
+# prefill and other decode batches as torch matmuls on the same weights. Padding is exact; the kernel is not
+# bit-exact (fp32 activations, its own accumulation order).
+MY_MLP = os.environ.get("MUSE_GLIMMER_MY_MLP", "0") == "1"
 # the decoder's prefix in the multimodal checkpoint (HF MuseGlimmerForConditionalGeneration)
 SRC = "model.language_model"
 
@@ -124,6 +129,35 @@ class RMSNorm(nn.Module):
 
     def forward(self, x):
         return (_rms(x, self.eps) * self.weight.float()).to(x.dtype)
+
+
+def per_core_gate_up_loader(rows: int, iph: int) -> SafetensorsWeightLoader:
+    """MUSE_GLIMMER_MY_MLP: this rank's gate and up as [2, H, 2 * iph], [q] = [gate half q | up half q], zero padded."""
+
+    def transform(slices: list, rank: int) -> torch.Tensor:
+        gate, up = (s[rank * rows:(rank + 1) * rows] for s in slices)  # [rows, H] each
+        half = rows // 2
+        out = torch.zeros(2, gate.shape[1], 2 * iph, dtype=gate.dtype)
+        for q in range(2):
+            out[q, :, :half] = gate[q * half:(q + 1) * half].t()
+            out[q, :, iph:iph + half] = up[q * half:(q + 1) * half].t()
+        return out
+
+    return SafetensorsWeightLoader(transform=transform)
+
+
+def per_core_down_loader(rows: int, iph: int) -> SafetensorsWeightLoader:
+    """MUSE_GLIMMER_MY_MLP: this rank's down rows as [2, iph, H], [q] = rows of half q, zero padded."""
+
+    def transform(slices: list, rank: int) -> torch.Tensor:
+        down = slices[0][:, rank * rows:(rank + 1) * rows].t()  # [rows, H]
+        half = rows // 2
+        out = torch.zeros(2, iph, down.shape[1], dtype=down.dtype)
+        for q in range(2):
+            out[q, :half] = down[q * half:(q + 1) * half]
+        return out
+
+    return SafetensorsWeightLoader(transform=transform)
 
 
 def column_rows_loader(rows: int) -> SafetensorsWeightLoader:
@@ -375,6 +409,20 @@ class MLP(nn.Module):
         self.split = TKG_MLP or SPLIT_MLP
         # the decode graph's nkilib MLP (MUSE_GLIMMER_TKG_MLP; set by the graph)
         self.tkg_decode = False
+        # the decode graph's per-core NKI MLP (MUSE_GLIMMER_MY_MLP; set by the graph)
+        self.my_decode = False
+        self.my = MY_MLP
+        if self.my:
+            if self.split:
+                raise ValueError("MUSE_GLIMMER_MY_MLP replaces MUSE_GLIMMER_TKG_MLP / SPLIT_MLP")
+            from .mlp_kernel import padded_half
+
+            iph = padded_half(rows)
+            self.gate_up_weight = nn.Parameter(torch.empty(2, config.hidden_size, 2 * iph, dtype=DTYPE))
+            set_weight_loader(self.gate_up_weight, per_core_gate_up_loader(rows, iph))
+            self.down_weight = nn.Parameter(torch.empty(2, iph, config.hidden_size, dtype=DTYPE))
+            set_weight_loader(self.down_weight, per_core_down_loader(rows, iph))
+            return
         if self.split:
             self.gate_weight = nn.Parameter(torch.empty(config.hidden_size, rows, dtype=DTYPE))
             self.up_weight = nn.Parameter(torch.empty(config.hidden_size, rows, dtype=DTYPE))
@@ -387,6 +435,17 @@ class MLP(nn.Module):
         set_weight_loader(self.down_weight, weights.row_parallel_loader(rows))
 
     def forward(self, x):
+        if self.my:
+            if self.my_decode and x.shape[0] == 1:
+                from .mlp_kernel import wrapped_mlp_decode_lnc2
+
+                out = wrapped_mlp_decode_lnc2()[2](x, self.gate_up_weight, self.down_weight)
+            else:
+                iph = self.down_weight.shape[1]
+                gu = torch.matmul(x, self.gate_up_weight)  # [2, T, 2 * iph]
+                h = _silu(gu[..., :iph]) * gu[..., iph:]
+                out = h.transpose(0, 1).reshape(x.shape[0], 2 * iph) @ self.down_weight.reshape(2 * iph, -1)
+            return neuron_collectives.all_reduce(self.attn_tp_group, out)
         if self.tkg_decode:
             from sglang_neuron.diffusion.vn.functional.mlp import _can_use_kernel, mlp as nkilib_mlp
 
@@ -435,6 +494,7 @@ class MuseGlimmerGraph(nn.Module):
             layer.self_attn.dense_decode = DENSE_DECODE and phase == "decode"
             layer.self_attn.tkg_decode = TKG_ATTN and phase == "decode"
             layer.mlp.tkg_decode = TKG_MLP and phase == "decode"
+            layer.mlp.my_decode = MY_MLP and phase == "decode"
         self.norm = RMSNorm(config.hidden_size, config.rms_norm_eps)
         self.lm_head = ColumnParallelLinear(config.hidden_size, config.vocab_size, dtype=DTYPE, gather_output=True,
                                             tp_group=group.device_group)
