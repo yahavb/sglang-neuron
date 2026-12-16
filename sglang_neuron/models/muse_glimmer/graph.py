@@ -82,6 +82,9 @@ if TKG_FULL_MASK:
 # MUSE_GLIMMER_SPLIT_MLP=1: gate and up as two [H, I / tp] torch matmuls (two weight streams) instead of one fused
 # gate_up matmul; the same columns, so the same values up to the matmul tiling.
 SPLIT_MLP = os.environ.get("MUSE_GLIMMER_SPLIT_MLP", "0") == "1"
+# MUSE_GLIMMER_NORM_PRESCALE=1: the centered norms' scale 1 + w computed once at load (fp32) instead of every step.
+# Exact: the same fp32 value.
+NORM_PRESCALE = os.environ.get("MUSE_GLIMMER_NORM_PRESCALE", "0") == "1"
 # the decoder's prefix in the multimodal checkpoint (HF MuseGlimmerForConditionalGeneration)
 SRC = "model.language_model"
 
@@ -97,10 +100,17 @@ class CenteredRMSNorm(nn.Module):
 
     def __init__(self, size: int, eps: float):
         super().__init__()
-        self.weight = nn.Parameter(torch.zeros(size, dtype=DTYPE))
+        if NORM_PRESCALE:
+            # the checkpoint's w loaded as the fp32 scale 1 + w (the same value the forward computes each step)
+            self.weight = nn.Parameter(torch.ones(size, dtype=torch.float32))
+            set_weight_loader(self.weight, SafetensorsWeightLoader(transform=lambda s, r: 1.0 + s[0][:].float()))
+        else:
+            self.weight = nn.Parameter(torch.zeros(size, dtype=DTYPE))
         self.eps = eps
 
     def forward(self, x):
+        if NORM_PRESCALE:
+            return (_rms(x, self.eps) * self.weight).to(x.dtype)
         return (_rms(x, self.eps) * (1.0 + self.weight.float())).to(x.dtype)
 
 
