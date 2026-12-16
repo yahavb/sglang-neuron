@@ -37,6 +37,18 @@ KV_ROW_WRITE = os.environ.get("MUSE_GLIMMER_KV_ROW_WRITE", "0") == "1"
 # MUSE_GLIMMER_KV_ROW_GATHER=1: read the cached K/V as whole-page rows of a [pages, page * d] view (exact: same values,
 # same order). Off: the 5-D advanced-index gather and permute.
 KV_ROW_GATHER = os.environ.get("MUSE_GLIMMER_KV_ROW_GATHER", "0") == "1"
+# Opt-in: sigmoid and silu written as exp + reciprocal, so the scalar engine stays on the exp
+# activation table the attention kernel's softmax already loaded (fewer table switches per layer).
+# Same math; rounding may differ slightly from the fused sigmoid/silu.
+EXP_ACT = os.environ.get("MUSE_GLIMMER_EXP_ACT", "0") == "1"
+
+
+def _sigmoid(x):
+    return torch.reciprocal(1.0 + torch.exp(-x)) if EXP_ACT else torch.sigmoid(x)
+
+
+def _silu(x):
+    return x * _sigmoid(x) if EXP_ACT else F.silu(x)
 # MUSE_GLIMMER_KV_ONEHOT_GATHER=1: gather the row's pages by a one-hot matmul over the pool (exact: one 1 * x term per
 # element), prefill and decode. Off: the 5-D advanced-index gather.
 KV_ONEHOT_GATHER = os.environ.get("MUSE_GLIMMER_KV_ONEHOT_GATHER", "0") == "1"
@@ -155,7 +167,7 @@ class Attention(nn.Module):
             inputs.pos_ids, inputs.max_context, float(self.q_scale),
             swa_start if self.sliding_window is not None else None)
         attn = out.reshape(B, nq, D).reshape(B, nq * D).to(DTYPE)  # [B, q_heads, d_head, 1] -> [B, nq * D]
-        out = (attn * torch.sigmoid(x @ self.gate_weight)) @ self.o_weight
+        out = (attn * _sigmoid(x @ self.gate_weight)) @ self.o_weight
         return neuron_collectives.all_reduce(self.attn_tp_group, out)
 
     def forward(self, x, positions, cos, sin, md):
@@ -237,7 +249,7 @@ class Attention(nn.Module):
         scores = scores.masked_fill(~allowed.view(B, 1, S, -1), float("-inf"))
         attn = torch.matmul(torch.softmax(scores, dim=-1), vb.float()).to(DTYPE)  # [B, nq, S, D]
         attn = attn.permute(0, 2, 1, 3).reshape(T, nq * D)
-        out = (attn * torch.sigmoid(x @ self.gate_weight)) @ self.o_weight
+        out = (attn * _sigmoid(x @ self.gate_weight)) @ self.o_weight
 
         self._write_kv(k, v, md, pages, bs, T)
         return neuron_collectives.all_reduce(self.attn_tp_group, out)
@@ -272,7 +284,7 @@ class Attention(nn.Module):
         p = torch.softmax(torch.cat([s_prior, s_new], dim=-1), dim=-1)
         attn = torch.matmul(p[..., :C], vc.float()) + p[..., C:] * v.view(B, 1, D).float()  # [B, nq, D]
         attn = attn.to(DTYPE).reshape(T, nq * D)
-        out = (attn * torch.sigmoid(x @ self.gate_weight)) @ self.o_weight
+        out = (attn * _sigmoid(x @ self.gate_weight)) @ self.o_weight
         self._write_kv(k, v, md, pages, bs, T)
         return neuron_collectives.all_reduce(self.attn_tp_group, out)
 
@@ -359,10 +371,10 @@ class MLP(nn.Module):
                 raise ValueError(f"MUSE_GLIMMER_TKG_MLP: nkilib's mlp cannot run x {tuple(x.shape)} on {x.device}")
             out = nkilib_mlp(x, self.gate_weight, self.up_weight, self.down_weight)
         elif self.split:
-            out = (F.silu(x @ self.gate_weight) * (x @ self.up_weight)) @ self.down_weight
+            out = (_silu(x @ self.gate_weight) * (x @ self.up_weight)) @ self.down_weight
         else:
             gate, up = (x @ self.gate_up_weight).chunk(2, dim=-1)
-            out = (F.silu(gate) * up) @ self.down_weight
+            out = (_silu(gate) * up) @ self.down_weight
         return neuron_collectives.all_reduce(self.attn_tp_group, out)
 
 
