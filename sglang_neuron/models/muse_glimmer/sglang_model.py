@@ -70,6 +70,17 @@ class MuseGlimmerForConditionalGeneration(ModelHost):
         if extra and phase == "decode":
             args = args + extra
             logger.info("%s %s compiler arguments: %s", self.name, phase, args)
+        # MUSE_GLIMMER_EXTRA_HLO_OPTS (space-separated, the decode graph only): extra hlo2tensorizer options, merged
+        # into the one --internal-hlo2tensorizer-options argument (a second such argument would replace the first)
+        hlo = os.environ.get("MUSE_GLIMMER_EXTRA_HLO_OPTS", "").split()
+        if hlo and phase == "decode":
+            from sglang_neuron.backend.stack import _HLO2TENSORIZER_ARG, with_hlo_options
+
+            if any(a.startswith(_HLO2TENSORIZER_ARG) for a in args):
+                args = with_hlo_options(args, add=tuple(hlo))
+            else:
+                args = args + [_HLO2TENSORIZER_ARG + " ".join(hlo)]
+            logger.info("%s %s compiler arguments: %s", self.name, phase, args)
         return args
 
     def build_graph(self, phase: str, config) -> nn.Module:
