@@ -50,6 +50,10 @@ DENSE_DECODE = os.environ.get("MUSE_GLIMMER_DENSE_DECODE", "0") == "1"
 # K/V write in place, one call per layer. The output gate and o_proj stay here (W_out=None). Not bit-exact (the kernel's
 # own precision). Off: the plain-PyTorch decode. Prefill keeps its path.
 TKG_ATTN = os.environ.get("MUSE_GLIMMER_TKG_ATTN", "0") == "1"
+# MUSE_GLIMMER_TKG_MLP=1: the decode's MLP through nkilib's mlp kernel (TKG mode: bf16, no norm, no bias), gate and up
+# held as two [H, I / tp] parameters (both graphs; the prefill's two torch matmuls compute the same columns). Not
+# bit-exact: the kernel accumulates in its own order. Off: one fused gate_up matmul in torch.
+TKG_MLP = os.environ.get("MUSE_GLIMMER_TKG_MLP", "0") == "1"
 # the decoder's prefix in the multimodal checkpoint (HF MuseGlimmerForConditionalGeneration)
 SRC = "model.language_model"
 
@@ -314,14 +318,33 @@ class MLP(nn.Module):
         if config.intermediate_size % tp:
             raise ValueError(f"an intermediate size of {config.intermediate_size} does not shard over {tp} ranks")
         rows = config.intermediate_size // tp
-        self.gate_up_weight = nn.Parameter(torch.empty(config.hidden_size, 2 * rows, dtype=DTYPE))
+        self.split = TKG_MLP
+        # the decode graph's nkilib MLP (MUSE_GLIMMER_TKG_MLP; set by the graph)
+        self.tkg_decode = False
+        if self.split:
+            self.gate_weight = nn.Parameter(torch.empty(config.hidden_size, rows, dtype=DTYPE))
+            self.up_weight = nn.Parameter(torch.empty(config.hidden_size, rows, dtype=DTYPE))
+            set_weight_loader(self.gate_weight, column_rows_loader(rows))
+            set_weight_loader(self.up_weight, column_rows_loader(rows))
+        else:
+            self.gate_up_weight = nn.Parameter(torch.empty(config.hidden_size, 2 * rows, dtype=DTYPE))
+            set_weight_loader(self.gate_up_weight, weights.gate_up_loader(rows, fused=False))
         self.down_weight = nn.Parameter(torch.empty(rows, config.hidden_size, dtype=DTYPE))
-        set_weight_loader(self.gate_up_weight, weights.gate_up_loader(rows, fused=False))
         set_weight_loader(self.down_weight, weights.row_parallel_loader(rows))
 
     def forward(self, x):
-        gate, up = (x @ self.gate_up_weight).chunk(2, dim=-1)
-        return neuron_collectives.all_reduce(self.attn_tp_group, (F.silu(gate) * up) @ self.down_weight)
+        if self.tkg_decode:
+            from sglang_neuron.diffusion.vn.functional.mlp import _can_use_kernel, mlp as nkilib_mlp
+
+            if not _can_use_kernel(x, self.gate_weight):  # the wrapper would fall back to torch without a word
+                raise ValueError(f"MUSE_GLIMMER_TKG_MLP: nkilib's mlp cannot run x {tuple(x.shape)} on {x.device}")
+            out = nkilib_mlp(x, self.gate_weight, self.up_weight, self.down_weight)
+        elif self.split:
+            out = (F.silu(x @ self.gate_weight) * (x @ self.up_weight)) @ self.down_weight
+        else:
+            gate, up = (x @ self.gate_up_weight).chunk(2, dim=-1)
+            out = (F.silu(gate) * up) @ self.down_weight
+        return neuron_collectives.all_reduce(self.attn_tp_group, out)
 
 
 class DecoderLayer(nn.Module):
@@ -357,6 +380,7 @@ class MuseGlimmerGraph(nn.Module):
         for layer in self.layers:
             layer.self_attn.dense_decode = DENSE_DECODE and phase == "decode"
             layer.self_attn.tkg_decode = TKG_ATTN and phase == "decode"
+            layer.mlp.tkg_decode = TKG_MLP and phase == "decode"
         self.norm = RMSNorm(config.hidden_size, config.rms_norm_eps)
         self.lm_head = ColumnParallelLinear(config.hidden_size, config.vocab_size, dtype=DTYPE, gather_output=True,
                                             tp_group=group.device_group)
@@ -442,7 +466,11 @@ class MuseGlimmerGraph(nn.Module):
             for n in ("input_layernorm", "post_attention_layernorm", "pre_feedforward_layernorm",
                       "post_feedforward_layernorm"):
                 m[f"{d}.{n}.weight"] = f"{s}.{n}.weight"
-            m[f"{d}.mlp.gate_up_weight"] = [f"{s}.mlp.gate_proj.weight", f"{s}.mlp.up_proj.weight"]
+            if TKG_MLP:
+                m[f"{d}.mlp.gate_weight"] = f"{s}.mlp.gate_proj.weight"
+                m[f"{d}.mlp.up_weight"] = f"{s}.mlp.up_proj.weight"
+            else:
+                m[f"{d}.mlp.gate_up_weight"] = [f"{s}.mlp.gate_proj.weight", f"{s}.mlp.up_proj.weight"]
             m[f"{d}.mlp.down_weight"] = f"{s}.mlp.down_proj.weight"
         return m
 
