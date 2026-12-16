@@ -50,6 +50,11 @@ DENSE_DECODE = os.environ.get("MUSE_GLIMMER_DENSE_DECODE", "0") == "1"
 # K/V write in place, one call per layer. The output gate and o_proj stay here (W_out=None). Not bit-exact (the kernel's
 # own precision). Off: the plain-PyTorch decode. Prefill keeps its path.
 TKG_ATTN = os.environ.get("MUSE_GLIMMER_TKG_ATTN", "0") == "1"
+# MUSE_GLIMMER_TKG_QKV_OUTSIDE=1 (with TKG_ATTN): the QKV projection as a torch matmul before the kernel, the kernel's
+# projection then by the identity [q + 2 kv, q + 2 kv]. Profile: inside the kernel the Tensor engine waits ~2.8 ms a step
+# for the QKV weight blocks, which the kernel can only start loading once it starts; outside, the compiler schedules the
+# load. Not bit-exact: the projection is rounded to bf16 before the kernel's norm. Off: the kernel projects.
+TKG_QKV_OUTSIDE = os.environ.get("MUSE_GLIMMER_TKG_QKV_OUTSIDE", "0") == "1"
 # MUSE_GLIMMER_TKG_MLP=1: the decode's MLP through nkilib's mlp kernel (TKG mode: bf16, no norm, no bias), gate and up
 # held as two [H, I / tp] parameters (both graphs; the prefill's two torch matmuls compute the same columns). Not
 # bit-exact: the kernel accumulates in its own order. Off: one fused gate_up matmul in torch.
@@ -136,8 +141,15 @@ class Attention(nn.Module):
         B = x.shape[0]
         ones = torch.ones(1, D, dtype=DTYPE, device=x.device)
         rope = self.use_rope
+        if TKG_QKV_OUTSIDE:
+            # the projection in torch (its weight load is the compiler's, prefetched); the kernel's own projection
+            # multiplies by the identity
+            qkv = x @ self.qkv_weight
+            X, W = qkv.unsqueeze(1), torch.eye(qkv.shape[-1], dtype=DTYPE, device=x.device)
+        else:
+            X, W = x.unsqueeze(1), self.qkv_weight
         out, _, _ = wrap_nki(_tkg_attention)[get_logical_nc_config()](
-            x.unsqueeze(1), self.qkv_weight, ones, ones, self.eps,
+            X, W, ones, ones, self.eps,
             cos_half if rope else None, sin_half if rope else None,
             inputs.table.view(B, -1), self.k_cache, self.v_cache, inputs.active_mask, inputs.update_idx,
             inputs.pos_ids, inputs.max_context, float(self.q_scale),
