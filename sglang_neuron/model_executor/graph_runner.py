@@ -45,6 +45,21 @@ PREFILL_MOE_BLOCKS_ENV = "SGLANG_NEURON_PREFILL_MOE_BLOCKS"
 PREFILL_MOE_NOCHECK_ENV = "SGLANG_NEURON_PREFILL_MOE_NOCHECK"
 
 
+def _debug_prefill_sleep() -> None:
+    """Debug only: Q3VL_DEBUG_PREFILL_SLEEP_FILE names a file holding a delay in ms, slept on the host before each
+    prefill launch (every rank reads the same file), to change a server's batch timing without changing any graph."""
+    path = os.environ.get("Q3VL_DEBUG_PREFILL_SLEEP_FILE")
+    if not path:
+        return
+    try:
+        with open(path) as f:
+            ms = float(f.read().strip() or 0)
+    except (OSError, ValueError):
+        return
+    if ms > 0:
+        time.sleep(ms / 1e3)
+
+
 def prefill_moe_ladder(environ=None) -> Dict[int, List[tuple]]:
     """Opt-in SGLANG_NEURON_PREFILL_MOE_BLOCKS: a comma list of bucket:max_real:blocks. A prefill chunk of at most max_real
     real tokens in that token bucket runs its moe_cte over only ``blocks`` blocks, a graph of its own (the full block
@@ -1413,6 +1428,7 @@ class NeuronModelRuntime:
         fingerprint (None on the first stage), and a non-last stage returns its boundary's descriptor."""
         bucket = bucket or self.buckets.prefill_bucket(md.num_tokens)
         token_ids = fb.input_ids.to("cpu")[: md.num_tokens]
+        _debug_prefill_sleep()
         if not getattr(self, "pp_active", False):
             if pp_proxy is not None:
                 raise RuntimeError("a pipeline boundary reached a runtime that is not a pipeline stage")
