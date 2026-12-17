@@ -44,6 +44,7 @@ from nkilib.core.moe.moe_tkg.moe_tkg_utils import (
 from nkilib.core.moe.moe_tkg.projection_utils import input_norm_load, transpose_store
 
 import os
+import sys
 
 from sglang_neuron.models.qwen3_vl_moe.fused_gate_up import (
     fused_gate_up_load,
@@ -52,6 +53,7 @@ from sglang_neuron.models.qwen3_vl_moe.fused_gate_up import (
     fused_gate_up_swap,
     noswap_down_accumulate,
     noswap_down_store,
+    batched_experts_t1,
 )
 
 # QWEN3_VL_MOE_DOWN_NOSWAP=1: the down projection with the activation stationary, experts summed in PSUM
@@ -60,6 +62,8 @@ DOWN_NOSWAP_ENV = "QWEN3_VL_MOE_DOWN_NOSWAP"
 FUSED_GATE_UP_ENV = "QWEN3_VL_MOE_FUSED_GATE_UP"
 # QWEN3_VL_MOE_PREFETCH_EXPERTS=1 (with both above): all K experts' weight loads issued before the expert loop
 PREFETCH_ENV = "QWEN3_VL_MOE_PREFETCH_EXPERTS"
+# QWEN3_VL_MOE_BATCHED_EXPERTS=1 (with both above): all K experts of a token in one pass (batched_experts_t1)
+BATCHED_ENV = "QWEN3_VL_MOE_BATCHED_EXPERTS"
 
 
 def _selective_expert_moe_tkg(
@@ -272,7 +276,23 @@ def _selective_expert_moe_tkg(
             )
             down_acc = down_psum_banks(dims, sbm, f"T{global_token_idx}_fdn_acc")
 
-        prefetch = os.environ.get(PREFETCH_ENV, "0") == "1" and noswap_down and fused_gate_up
+        batched = os.environ.get(BATCHED_ENV, "0") == "1" and noswap_down and fused_gate_up
+        print(f"KMM selective trace: fused={int(fused_gate_up)} noswap={int(noswap_down)} "
+              f"prefetch={int(os.environ.get(PREFETCH_ENV, '0') == '1')} batched={int(batched)}", file=sys.stderr, flush=True)
+        if batched:
+            batched_experts_t1(
+                hidden=input_sb.slice(dim=1, start=global_token_idx, end=global_token_idx + 1),
+                expert_idx=expert_idx,
+                token_idx=global_token_idx,
+                gate_up_all=initial_gate_proj_weights,
+                down_all=initial_down_proj_weights,
+                affinity=expert_affinity_sb,
+                acc=down_acc,
+                params=params,
+                dims=dims,
+                sbm=sbm,
+            )
+        prefetch = os.environ.get(PREFETCH_ENV, "0") == "1" and noswap_down and fused_gate_up and not batched
         pre_gu, pre_dn = [None] * dims.K, [None] * dims.K
         if prefetch:
             # every routed expert's gate/up and down slices in flight at once: the expert loop then waits on bytes,
@@ -287,7 +307,7 @@ def _selective_expert_moe_tkg(
                 )
 
         sbm.open_scope(interleave_degree=memory_safe_degree)
-        for expert_k_idx in range(dims.K):
+        for expert_k_idx in range(0 if batched else dims.K):
             sbm.set_name_prefix(f"T{global_token_idx}_K{expert_k_idx}_")
             # Gate Up projection
 
