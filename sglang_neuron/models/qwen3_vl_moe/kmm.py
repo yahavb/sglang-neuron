@@ -10,6 +10,7 @@ selective bf16 decode while the fused block is traced, and leaves every other tr
 
 import contextlib
 import os
+import sys
 
 KMM_ENV = "QWEN3_VL_MOE_GATE_UP_COLTILE"
 
@@ -30,12 +31,15 @@ def column_tiled_gate_up():
     class ColumnTiledParams(real_params):
         def __init__(self, *args, **kwargs):
             kwargs["use_tkg_gate_up_proj_column_tiling"] = True
+            print("KMM column tiling: MLPParameters patched", file=sys.stderr, flush=True)
             super().__init__(*args, **kwargs)
 
     def gate_up(*args, **kwargs):
         kwargs["share_memory_scope"] = False
+        print("KMM column tiling: gate/up call patched", file=sys.stderr, flush=True)
         return real_gate_up(*args, **kwargs)
 
+    print("KMM column tiling: tracing with the patch", file=sys.stderr, flush=True)
     moe_tkg_mod.MLPParameters, sel_mod.process_gate_up_projection = ColumnTiledParams, gate_up
     try:
         yield
