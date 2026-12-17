@@ -25,7 +25,7 @@ import logging
 import os
 import time
 import weakref
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace as _dc_replace
 from typing import Callable, Dict, List, Optional
 
 import torch
@@ -176,6 +176,10 @@ def check_in_place(written, targets: Dict[str, torch.Tensor], kind: str) -> None
 
 def _round_up(x: int, m: int) -> int:
     return (x + m - 1) // m * m
+
+
+# the prefill metadata tensors a ladder rerun rebuilds its inputs from (_run_laddered_prefill)
+_MD_TENSORS = ("block_table", "slot_mapping", "seq_lens", "positions")
 
 
 @dataclass
@@ -1496,8 +1500,22 @@ class NeuronModelRuntime:
                             bucket, blocks, filled, stats["filled_max"])
             return filled > blocks
 
+        # the rerun rebuilds its inputs from a copy taken now: by the time an async check runs, other batches have been
+        # scheduled, and the live metadata and ids may be views SGLang has reused for them
+        launched = (token_ids.clone(), {f: getattr(md, f).clone() for f in _MD_TENSORS})
+        launched_md = _dc_replace(md, **launched[1])
+
         def rerun(t1):
-            out = self._run(self.build_model_inputs(md, token_ids=token_ids, bucket=bucket, **sampling_kwargs),
+            changed = [f for f in _MD_TENSORS if not torch.equal(getattr(md, f), launched[1][f])]
+            if not torch.equal(token_ids, launched[0]):
+                changed.append("token_ids")
+            if changed:
+                stats["changed"] = stats.get("changed", 0) + 1
+                logger.warning("[neuron] prefill block ladder rerun: %s changed between the launch and the check "
+                               "(%d reruns so far had changed inputs); the rerun uses the launch's copy",
+                               ", ".join(changed), stats["changed"])
+            out = self._run(self.build_model_inputs(launched_md, token_ids=launched[0], bucket=bucket,
+                                                    **sampling_kwargs),
                             n_real=1, phase="prefill")
             stats["reruns"] += 1
             logger.info("[neuron] prefill block ladder rerun: %d real tokens in bucket %d filled more than %d blocks "
