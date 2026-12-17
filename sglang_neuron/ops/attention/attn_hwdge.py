@@ -115,10 +115,84 @@ def norm_dma_load():
               flush=True)
 
 
+ACT_TRIM_ENV = "QWEN3_VL_MOE_ACT_TABLE_TRIM"
+
+
+def act_trim_enabled() -> bool:
+    """QWEN3_VL_MOE_ACT_TABLE_TRIM=1: the RMSNorms (nkilib rmsnorm_tkg: the attention input norm and the MoE norm;
+    attention_block_tkg's in-place QK norm) compute rsqrt and square without the Scalar engine's activation table.
+
+    Why: the TP16 decode profile (227.68 tok/s) loads an activation table 5x a layer, 1.28 us each (6.5 us a layer,
+    0.31 ms a step): rsqrt (norm) -> exp (attention) -> rsqrt (MoE norm) -> exp (router) -> silu -> rsqrt... With the
+    norms off the table the sequence is exp, exp, silu: 2 loads a layer.
+
+    How: while the kernels trace, `nisa` in those two modules is a proxy whose activation() keeps every function but
+    square and rsqrt. square -> a Vector multiply x*x; rsqrt(data*scale + bias) -> one Vector tensor_scalar
+    (multiply, add; reads PSUM) and one GpSimd rsqrt (the ALU's rsqrt is GpSimd-only, SBUF-only)."""
+    return os.environ.get(ACT_TRIM_ENV, "0") == "1"
+
+
+class _NisaActTrim:
+    def __init__(self, nisa, nl, tag):
+        self._nisa, self._nl, self._tag, self.calls = nisa, nl, tag, {"square": 0, "rsqrt": 0}
+
+    def __getattr__(self, name):
+        return getattr(self._nisa, name)
+
+    def activation(self, *args, **kwargs):
+        nisa, nl = self._nisa, self._nl
+        names = ("dst", "op", "data", "bias", "scale")
+        b = dict(zip(names, args))
+        b.update(kwargs)
+        op, dst, data = b.get("op"), b.get("dst"), b.get("data")
+        extra = set(b) - set(names)
+        scale, bias = b.get("scale", 1.0), b.get("bias")
+        if extra or dst is None or data is None:
+            return nisa.activation(*args, **kwargs)
+        if op is nl.square and bias is None and scale in (None, 1.0):
+            self.calls["square"] += 1
+            return nisa.tensor_tensor(dst, data, data, nl.multiply)
+        if op is nl.rsqrt and isinstance(scale, (int, float)) and getattr(dst, "buffer", None) == nl.sbuf:
+            self.calls["rsqrt"] += 1
+            if bias is None:
+                nisa.tensor_scalar(dst=dst, data=data, op0=nl.multiply, operand0=float(scale),
+                                   engine=nisa.engine.vector)
+            else:
+                nisa.tensor_scalar(dst=dst, data=data, op0=nl.multiply, operand0=float(scale), op1=nl.add,
+                                   operand1=bias, engine=nisa.engine.vector)
+            return nisa.tensor_scalar(dst=dst, data=dst, op0=nl.rsqrt, operand0=None, engine=nisa.engine.gpsimd)
+        return nisa.activation(*args, **kwargs)
+
+
+@contextlib.contextmanager
+def act_table_trim():
+    import importlib
+
+    import nki.isa as nisa
+    import nki.language as nl
+
+    mods = [importlib.import_module(m) for m in ("nkilib.core.subkernels.rmsnorm_tkg",
+                                                  "nkilib.experimental.transformer.attention_block_tkg")]
+    saved = {m: m.nisa for m in mods}
+    proxies = {m: _NisaActTrim(nisa, nl, m.__name__.rsplit(".", 1)[-1]) for m in mods}
+    for m, p in proxies.items():
+        m.nisa = p
+    try:
+        yield
+    finally:
+        for m, n in saved.items():
+            m.nisa = n
+        print("KMM act table trim traced: " + ", ".join(
+            f"{p._tag} square->vector {p.calls['square']}x rsqrt->vector+gpsimd {p.calls['rsqrt']}x"
+            for p in proxies.values()), file=sys.stderr, flush=True)
+
+
 def maybe():
     stack = contextlib.ExitStack()
     if norm_dma_enabled():
         stack.enter_context(norm_dma_load())
+    if act_trim_enabled():
+        stack.enter_context(act_table_trim())
     if icol_enabled():
         stack.enter_context(qkv_i_column_tiling())
     if enabled():
