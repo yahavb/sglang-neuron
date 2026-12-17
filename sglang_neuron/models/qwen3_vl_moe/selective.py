@@ -62,7 +62,10 @@ def _moe_block_tkg_selective(inp, gamma, router_weights, expert_gate_up_weights,
     import sys
 
     print(f"KMM moe block trace: gamma dtype={gamma.dtype}", file=sys.stderr, flush=True)
-    with patch:
+    from sglang_neuron.ops.attention import attn_hwdge
+
+    norm_dma = attn_hwdge.norm_dma_load() if attn_hwdge.norm_dma_enabled() else contextlib.nullcontext()
+    with patch, norm_dma:
         return moe_block_tkg(
             inp=inp, gamma=gamma, router_weights=router_weights,
             expert_gate_up_weights=expert_gate_up_weights, expert_down_weights=expert_down_weights,

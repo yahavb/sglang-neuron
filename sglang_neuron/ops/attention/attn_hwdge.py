@@ -92,8 +92,33 @@ def qkv_i_column_tiling():
               file=sys.stderr, flush=True)
 
 
+def norm_dma_enabled() -> bool:
+    """QWEN3_VL_MOE_NORM_DMA_LOAD=1: the fused input norms (attention_block_tkg's and moe_block_tkg's rmsnorm) load
+    x [T, H] into their [128, T, H1] SBUF layout with one permuted strided DMA instead of a contiguous load plus
+    nc_transposes on the PE array. nkilib picks the transpose path for H <= _CONTIGUOUS_LOAD_H_THRESHOLD; at T = 1 it is
+    ~32 PE instructions, about 3 us in the attention kernel and 4 us in the MoE kernel at TP16."""
+    return os.environ.get("QWEN3_VL_MOE_NORM_DMA_LOAD", "0") == "1"
+
+
+@contextlib.contextmanager
+def norm_dma_load():
+    import importlib
+
+    mod = importlib.import_module("nkilib.core.subkernels.norm_tkg_utils")
+    orig = mod._CONTIGUOUS_LOAD_H_THRESHOLD
+    mod._CONTIGUOUS_LOAD_H_THRESHOLD = 0
+    try:
+        yield
+    finally:
+        mod._CONTIGUOUS_LOAD_H_THRESHOLD = orig
+        print(f"KMM norm dma load traced: norm_tkg_utils contiguous-load threshold {orig} -> 0", file=sys.stderr,
+              flush=True)
+
+
 def maybe():
     stack = contextlib.ExitStack()
+    if norm_dma_enabled():
+        stack.enter_context(norm_dma_load())
     if icol_enabled():
         stack.enter_context(qkv_i_column_tiling())
     if enabled():
