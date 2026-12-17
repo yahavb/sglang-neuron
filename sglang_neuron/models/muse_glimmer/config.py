@@ -64,7 +64,7 @@ def text_config(hf_config) -> MuseGlimmerTextConfig:
         rope_theta = float((_get(c, "rope_parameters") or {}).get("rope_theta", 0) or next(t for t in thetas if t))
         if len({t for t in thetas if t}) > 1:
             raise ValueError(f"Muse-Glimmer: one RoPE theta is served, the config has {sorted(set(thetas))}")
-        # the export's defaults where a key is absent, as the validated vLLM Neuron port (contrib muse_glimmer)
+        # the export's defaults where a key is absent
         q_scale = float(_get(c, "qk_scale_factor", 3.87)) / math.sqrt(head_dim)
         cap = _get(c, "final_logit_softcapping", 20.0)
     else:

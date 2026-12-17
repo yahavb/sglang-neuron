@@ -743,9 +743,9 @@ class NeuronModelRuntime:
 
             group = sgl_ps.get_tp_group().cpu_group
         for kind, bucket, context in shapes:
+            packed = self.multi_prefill_rows if kind == "prefill" else 0
             logger.info("[neuron] warm %s bucket=%d%s%s", kind, bucket, f" context={context}" if context else "",
-                        f" multi-request rows={self.multi_prefill_rows}" if kind == "prefill" and self.multi_prefill_rows
-                        else "")
+                        f" multi-request rows={packed}" if packed else "")
             kwargs = self._synthetic_inputs(kind, bucket, context)
             # torch-neuronx compiles the shape's graph at this call; its executors' NEFFs belong to the shape
             with stack.compile_scope(self.compiler_args), \
@@ -1047,9 +1047,9 @@ class NeuronModelRuntime:
             if fresh_table is None:
                 fresh_table = getattr(self, "fresh_prefill_table", False) and int(md.cached_seq_len) == 0
             if fresh_table:
-                # no prior to read: a table of SGLANG_NEURON_FRESH_PREFILL_PAGES pages (default one; the models that
-                # take it read the prior only through the table and write the chunk's K/V by slot_mapping)
-                max_blocks = envs.fresh_prefill_pages()
+                # no prior to read: a table of one page (the models that take it read the prior only through the
+                # table and write the chunk's K/V by slot_mapping)
+                max_blocks = 1
             else:
                 max_blocks = self.buckets.max_blocks()
                 if self.prefill_table_pad:

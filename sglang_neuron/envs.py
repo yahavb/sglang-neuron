@@ -121,19 +121,18 @@ def decode_contexts(environ=os.environ) -> list:
 
 def fresh_prefill_table(environ=os.environ) -> bool:
     """SGLANG_NEURON_FRESH_PREFILL_TABLE=1: a prefill forward with no cached prefix (every packed forward under
-    SGLANG_NEURON_MULTI_REQ_PREFILL, and a prompt's first chunk) runs a graph whose block table is one page instead of the
-    whole context's: its attention gathers and masks no empty prior. A prefill with a cached prefix
-    keeps the whole table. One more prefill graph per token bucket. Models that declare multi_request_prefill only."""
+    SGLANG_NEURON_MULTI_REQ_PREFILL, and a prompt's first chunk) runs a graph whose block table is one page instead of
+    the whole context's: its attention gathers and masks no empty prior. A prefill with a cached prefix keeps the whole
+    table. One more prefill graph per token bucket. Models that declare multi_request_prefill only."""
     raw = (environ.get("SGLANG_NEURON_FRESH_PREFILL_TABLE") or "0").strip()
     if raw not in ("0", "1"):
         raise ValueError(f"SGLANG_NEURON_FRESH_PREFILL_TABLE={raw!r}: set 1 or 0, or leave it unset")
     return raw == "1"
 
 
-def fresh_prefill_pages(environ=os.environ) -> int:
-    """SGLANG_NEURON_FRESH_PREFILL_PAGES (default 1): the table width, in pages, of SGLANG_NEURON_FRESH_PREFILL_TABLE's
-    graph. A wider table only adds masked prior slots; the attention's summation order follows the width."""
-    raw = (environ.get("SGLANG_NEURON_FRESH_PREFILL_PAGES") or "1").strip()
-    if not raw.isdigit() or int(raw) < 1:
-        raise ValueError(f"SGLANG_NEURON_FRESH_PREFILL_PAGES={raw!r}: set a positive page count, or leave it unset")
-    return int(raw)
+def muse_glimmer_tkg_attn(environ=os.environ) -> bool:
+    """SGLANG_NEURON_MUSE_GLIMMER_TKG_ATTN=1: Muse-Glimmer's decode attention through nkilib's attention_block_tkg
+    (models/muse_glimmer/graph.py). Off: the PyTorch decode."""
+    from sglang_neuron import env_registry
+
+    return env_registry.zero_or_one("SGLANG_NEURON_MUSE_GLIMMER_TKG_ATTN", environ)

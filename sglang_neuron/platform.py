@@ -496,7 +496,8 @@ def _check_plugin_env(server_args) -> None:
     envs.mla_pool_layout()
     envs.decode_contexts()
     envs.fresh_prefill_table()
-    envs.fresh_prefill_pages()
+    envs.multi_req_prefill_rows()
+    envs.muse_glimmer_tkg_attn()
     pp_boundary_dump.send_count()
 
 

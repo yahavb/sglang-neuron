@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """The Muse-Glimmer text decoder as the runtime's role graphs (one class, ``phase`` prefill or decode), on attention
-TP, in plain PyTorch: the same math as the validated vLLM Neuron port (vllm-neuron contrib/models/muse_glimmer,
-model_bf16.py), which follows HF MuseGlimmerTextModel. No NKI kernel runs in the model; the KV cache is the runtime's
-paged pool, read through the block table and written at the slot mapping.
+TP, following HF MuseGlimmerTextModel. The prefill and the plain decode are PyTorch over the runtime's paged pool, read
+through the block table and written at the slot mapping; with SGLANG_NEURON_MUSE_GLIMMER_TKG_ATTN the decode's
+attention runs nkilib's attention_block_tkg.
 
 Muse-Glimmer, as HF:
   - a weight-less RMSNorm after the embedding; a standard RMSNorm (x * w) at the end
@@ -13,13 +13,13 @@ Muse-Glimmer, as HF:
   - logits = cap * tanh(logits * output_multiplier / cap), on each rank's vocabulary shard
 """
 
-import os
 
 import torch
 import torch.nn.functional as F
 from sglang.srt.distributed.parallel_state import get_attn_tp_group
 from torch import nn
 
+from sglang_neuron import envs
 from sglang_neuron.layers import ColumnParallelLinear
 from sglang_neuron.layers.embedding import VocabDimShardedEmbedding
 from sglang_neuron.mem_cache.kv_cache import KVSpec, LayerSpec
@@ -31,25 +31,6 @@ from sglang_neuron.utils.checkpoints import SafetensorsCheckpoint
 from sglang_neuron.utils.weight_loader import SafetensorsWeightLoader, set_weight_loader
 
 DTYPE = torch.bfloat16
-# MUSE_GLIMMER_KV_ROW_WRITE=1: write K/V as rows of a [slots, d] view (exact, same values and slots) and declare the
-# caches in_place_targets, so the warm-up refuses a cache the NEFF copies back. Off: the original 3-D index write.
-KV_ROW_WRITE = os.environ.get("MUSE_GLIMMER_KV_ROW_WRITE", "0") == "1"
-# MUSE_GLIMMER_KV_ROW_GATHER=1: read the cached K/V as whole-page rows of a [pages, page * d] view (exact: same values,
-# same order). Off: the 5-D advanced-index gather and permute.
-KV_ROW_GATHER = os.environ.get("MUSE_GLIMMER_KV_ROW_GATHER", "0") == "1"
-# MUSE_GLIMMER_KV_ONEHOT_GATHER=1: gather the row's pages by a one-hot matmul over the pool (exact: one 1 * x term per
-# element), prefill and decode. Off: the 5-D advanced-index gather.
-KV_ONEHOT_GATHER = os.environ.get("MUSE_GLIMMER_KV_ONEHOT_GATHER", "0") == "1"
-# MUSE_GLIMMER_DENSE_DECODE=1: the decode attends over the whole KV pool read in place, the row's slots found by the
-# block table's inverse, instead of gathering its pages (profile: the gather is ~45 ms of a 91 ms step at a 16K pool).
-# Same keys and values; the softmax sums over the pool in another order. Off: the gather. Prefill keeps the gather.
-DENSE_DECODE = os.environ.get("MUSE_GLIMMER_DENSE_DECODE", "0") == "1"
-# MUSE_GLIMMER_TKG_ATTN=1: the decode's attention through nkilib's attention_block_tkg (the platform's dense decode
-# kernel, ops/attention/attention_decode_paged): QKV projection, the weight-less Q/K RMSNorm, RoPE (none on the NoPE
-# layers), attention over the row's pages masked by position (a sliding layer's window by swa_start_pos_ids) and the
-# K/V write in place, one call per layer. The output gate and o_proj stay here (W_out=None). Not bit-exact (the kernel's
-# own precision). Off: the plain-PyTorch decode. Prefill keeps its path.
-TKG_ATTN = os.environ.get("MUSE_GLIMMER_TKG_ATTN", "0") == "1"
 # the decoder's prefix in the multimodal checkpoint (HF MuseGlimmerForConditionalGeneration)
 SRC = "model.language_model"
 
@@ -114,17 +95,13 @@ class Attention(nn.Module):
         set_weight_loader(self.qkv_weight, weights.fused_qkv_weight_loader(tp, q, kvw, kv))
         set_weight_loader(self.gate_weight, column_rows_loader(q))
         set_weight_loader(self.o_weight, weights.row_parallel_loader(q))
-        # the decode graph's attention over the whole pool (MUSE_GLIMMER_DENSE_DECODE; set by the graph)
-        self.dense_decode = False
-        # the decode graph's nkilib attention (MUSE_GLIMMER_TKG_ATTN; set by the graph)
-        self.tkg_decode = False
         # bound by bind_kv_cache: [pages, kv_heads, page, d] each
         self.k_cache = None
         self.v_cache = None
 
     def tkg(self, x, cos_half, sin_half, inputs, swa_start):
-        """MUSE_GLIMMER_TKG_ATTN: one decode step (one token a row) of this layer through nkilib attention_block_tkg;
-        returns the layer's attention output, all-reduced over the attention TP."""
+        """SGLANG_NEURON_MUSE_GLIMMER_TKG_ATTN: one decode step (one token a row) of this layer through nkilib
+        attention_block_tkg; returns the layer's attention output, all-reduced over the attention TP."""
         from sglang_neuron.backend.stack import wrap_nki
         from sglang_neuron.utils.hardware_config import get_logical_nc_config
 
@@ -161,25 +138,10 @@ class Attention(nn.Module):
             q, k = _rope(q, cos, sin), _rope(k, cos, sin)
 
         pages = self.k_cache.shape[0]
-        if self.dense_decode and S == 1 and nkh == 1:
-            return self._dense_decode(x, q, k, v, positions, md, pages, bs, B, nblk, T)
         # the cached K/V of each row: [B, nkh, nblk * bs, D]
         table = torch.clamp(block_table, min=0).to(torch.long)
-        if KV_ONEHOT_GATHER and nkh == 1:
-            # the row's pages in table order by a one-hot matmul over the whole pool, read in place: each output element
-            # is one 1 * x term (the rest exact zeros of a zero-initialised, finite pool), so the same bf16 values as
-            # the gather below, without its dynamic DMA
-            onehot = (table.unsqueeze(-1) == torch.arange(pages, device=x.device).view(1, 1, pages)).to(DTYPE)
-            kc = torch.matmul(onehot, self.k_cache.view(pages, bs * D)).view(B, 1, nblk * bs, D)
-            vc = torch.matmul(onehot, self.v_cache.view(pages, bs * D)).view(B, 1, nblk * bs, D)
-        elif KV_ROW_GATHER and nkh == 1:
-            # whole pages as rows of a [pages, page * d] view: one index_select of nblk rows of page * d each, the
-            # same values in the same order as the 5-D gather + permute below (one KV head: the permute moves nothing)
-            kc = self.k_cache.view(pages, bs * D).index_select(0, table.reshape(-1)).view(B, 1, nblk * bs, D)
-            vc = self.v_cache.view(pages, bs * D).index_select(0, table.reshape(-1)).view(B, 1, nblk * bs, D)
-        else:
-            kc = self.k_cache[table].permute(0, 2, 1, 3, 4).reshape(B, nkh, nblk * bs, D)
-            vc = self.v_cache[table].permute(0, 2, 1, 3, 4).reshape(B, nkh, nblk * bs, D)
+        kc = self.k_cache[table].permute(0, 2, 1, 3, 4).reshape(B, nkh, nblk * bs, D)
+        vc = self.v_cache[table].permute(0, 2, 1, 3, 4).reshape(B, nkh, nblk * bs, D)
 
         # the absolute position of each cached slot; a decode's sliding table is trimmed to the window and starts at
         # swa_kv_pos_offset
@@ -226,54 +188,12 @@ class Attention(nn.Module):
         self._write_kv(k, v, md, pages, bs, T)
         return neuron_collectives.all_reduce(self.attn_tp_group, out)
 
-    def _dense_decode(self, x, q, k, v, positions, md, pages, bs, B, nblk, T):
-        """MUSE_GLIMMER_DENSE_DECODE: a decode step (one token a row, one KV head a rank) over the whole pool, read in
-        place, with each slot's position from the inverse of the row's block table; slots outside the table are masked.
-        The same keys and values as the gather path, so the same attention up to the softmax's summation order."""
-        nq, D = self.num_heads, self.head_dim
-        C = pages * bs
-        dev = x.device
-        kc = self.k_cache.view(1, C, D)
-        vc = self.v_cache.view(1, C, D)
-        # each page's column in the row's table (-1: not in it); unused table entries go to a spare column
-        cols = torch.arange(nblk, device=dev).view(1, nblk).expand(B, nblk)
-        dst = torch.where(md["block_table_tensor"] >= 0, md["block_table_tensor"].to(torch.long),
-                          torch.full_like(cols, pages))
-        inv = torch.full((B, pages + 1), -1, dtype=torch.long, device=dev).scatter(1, dst, cols)[:, :pages]
-        slot_pos = (inv.unsqueeze(-1) * bs + torch.arange(bs, device=dev).view(1, 1, bs)).view(B, C)
-        valid = (inv >= 0).unsqueeze(-1).expand(B, pages, bs).reshape(B, C)
-        offset = md.get("swa_kv_pos_offset")
-        if self.sliding_window is not None and offset is not None:
-            slot_pos = slot_pos + offset.view(B, 1).to(slot_pos.dtype)
-        pos = positions.view(B, 1).to(slot_pos.dtype)
-        prior_ok = valid & (slot_pos < pos)
-        if self.sliding_window is not None:
-            prior_ok = prior_ok & (slot_pos > pos - self.sliding_window)
-        qf = q.view(B, nq, D).float()
-        s_prior = torch.matmul(qf, kc.float().transpose(-1, -2))  # [B, nq, C]
-        s_new = (qf * k.view(B, 1, D).float()).sum(-1, keepdim=True)  # [B, nq, 1]
-        s_prior = s_prior.masked_fill(~prior_ok.view(B, 1, C), float("-inf"))
-        p = torch.softmax(torch.cat([s_prior, s_new], dim=-1), dim=-1)
-        attn = torch.matmul(p[..., :C], vc.float()) + p[..., C:] * v.view(B, 1, D).float()  # [B, nq, D]
-        attn = attn.to(DTYPE).reshape(T, nq * D)
-        out = (attn * torch.sigmoid(x @ self.gate_weight)) @ self.o_weight
-        self._write_kv(k, v, md, pages, bs, T)
-        return neuron_collectives.all_reduce(self.attn_tp_group, out)
-
     def _write_kv(self, k, v, md, pages, bs, T):
-        D = self.head_dim
-        nkh = self.num_kv_heads
         # write this step's K/V; slots outside the pool (padding) go to slot 0, on SGLang's reserved page
         slots = md["slot_mapping"].reshape(-1).to(torch.long)
         slots = torch.where((slots < 0) | (slots >= pages * bs), torch.zeros_like(slots), slots)
-        if KV_ROW_WRITE and nkh == 1:
-            # one row per slot of the [pages * page, d] view, as GLM-5.2's caches. Measured on trn2: no faster than the
-            # 3-D index write below (both written in place; in_place_targets checks it at warm-up)
-            self.k_cache.view(pages * bs, D).index_put_((slots,), k.reshape(T, D).to(self.k_cache.dtype))
-            self.v_cache.view(pages * bs, D).index_put_((slots,), v.reshape(T, D).to(self.v_cache.dtype))
-        else:
-            self.k_cache[slots // bs, :, slots % bs] = k.to(self.k_cache.dtype)
-            self.v_cache[slots // bs, :, slots % bs] = v.to(self.v_cache.dtype)
+        self.k_cache[slots // bs, :, slots % bs] = k.to(self.k_cache.dtype)
+        self.v_cache[slots // bs, :, slots % bs] = v.to(self.v_cache.dtype)
 
 
 try:
@@ -283,7 +203,8 @@ except ImportError:  # CPU-only environments
 
 
 def _tkg_attention_impl(X, W_qkv, q_norm, k_norm, norm_eps, cos, sin, active_blocks_table, K_cache, V_cache,
-                        attention_mask, kv_cache_update_idx, pos_ids, max_context_len, softmax_scale, swa_start_pos_ids):
+                        attention_mask, kv_cache_update_idx, pos_ids, max_context_len, softmax_scale,
+                        swa_start_pos_ids):
     from nkilib.core.utils.common_types import QuantizationType
     from nkilib.experimental.transformer.attention_block_tkg import attention_block_tkg
 
@@ -356,14 +277,12 @@ class MuseGlimmerGraph(nn.Module):
             raise ValueError(f"a role graph is a prefill or a decode, not {phase!r}")
         self.config = config
         self.phase = phase
+        self.tkg_attn = phase == "decode" and envs.muse_glimmer_tkg_attn()
         self.tp_group = get_attn_tp_group()
         self.lm_head_tp_group = group = groups.get_neuron_attn_tp_group()
         self.embed_tokens = VocabDimShardedEmbedding(config.vocab_size, config.hidden_size, dtype=DTYPE,
                                                      tp_group=group.device_group)
         self.layers = nn.ModuleList([DecoderLayer(config, i) for i in range(config.num_hidden_layers)])
-        for layer in self.layers:
-            layer.self_attn.dense_decode = DENSE_DECODE and phase == "decode"
-            layer.self_attn.tkg_decode = TKG_ATTN and phase == "decode"
         self.norm = RMSNorm(config.hidden_size, config.rms_norm_eps)
         self.lm_head = ColumnParallelLinear(config.hidden_size, config.vocab_size, dtype=DTYPE, gather_output=True,
                                             tp_group=group.device_group)
@@ -388,11 +307,12 @@ class MuseGlimmerGraph(nn.Module):
         h = self.embed_tokens(input_ids, scatter_tokens=False, rank=rank)
         h = _rms(h, self.config.rms_norm_eps).to(h.dtype)
         cos, sin = self._rope_tables(positions)
-        if self.phase == "decode" and TKG_ATTN:
+        if self.tkg_attn:
             from sglang_neuron.ops.attention.attention_decode_paged import paged_decode_inputs
 
             if self.layers[0].self_attn.num_kv_heads != 1:
-                raise ValueError("MUSE_GLIMMER_TKG_ATTN reads one KV head a rank (an attention TP of at least the KV heads)")
+                raise ValueError("SGLANG_NEURON_MUSE_GLIMMER_TKG_ATTN reads one KV head a rank (an attention TP of "
+                                 "at least the KV heads)")
             full = next(l.self_attn.name for l in self.layers if l.self_attn.sliding_window is None)
             fmd = attn_metadata[full]
             a0 = self.layers[0].self_attn
@@ -408,12 +328,9 @@ class MuseGlimmerGraph(nn.Module):
                 a = layer.self_attn
                 h = h + layer.post_attention_layernorm(a.tkg(layer.input_layernorm(h), cos_h, sin_h, inputs, swa_start))
                 h = h + layer.post_feedforward_layernorm(layer.mlp(layer.pre_feedforward_layernorm(h)))
-            h = self.norm(h.index_select(0, sampling_positions))
-            logits = self.lm_head(h)
-            cap = self.config.logit_cap
-            return (torch.tanh(logits.float() * (self.config.output_multiplier / cap)) * cap).to(logits.dtype)
-        for layer in self.layers:
-            h = layer(h, positions, cos, sin, attn_metadata[layer.self_attn.name])
+        else:
+            for layer in self.layers:
+                h = layer(h, positions, cos, sin, attn_metadata[layer.self_attn.name])
         h = self.norm(h.index_select(0, sampling_positions))
         logits = self.lm_head(h)
         cap = self.config.logit_cap
@@ -421,17 +338,6 @@ class MuseGlimmerGraph(nn.Module):
 
     def get_kv_spec(self) -> KVSpec:
         return KVSpec(layers=[LayerSpec(name=name) for name in self.layer_names])
-
-    def in_place_targets(self) -> dict:
-        """With MUSE_GLIMMER_KV_ROW_WRITE, the caches the graph writes in place, which the warm-up proves."""
-        if not KV_ROW_WRITE:
-            return {}
-        out = {}
-        for layer in self.layers:
-            a = layer.self_attn
-            if a.num_kv_heads == 1:
-                out[f"{a.name}.k_cache"], out[f"{a.name}.v_cache"] = a.k_cache, a.v_cache
-        return out
 
     def bind_kv_cache(self, kv_caches: dict) -> None:
         for layer in self.layers:
