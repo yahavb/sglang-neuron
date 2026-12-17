@@ -62,7 +62,8 @@ FUSED_ENV = "QWEN3_VL_MOE_FUSED_GATE_UP"
 
 
 def fused_enabled() -> bool:
-    return os.environ.get(FUSED_ENV, "0") == "1"
+    """The vendored expert loop runs when the fused gate/up or the non-swap down (or both) is switched on."""
+    return os.environ.get(FUSED_ENV, "0") == "1" or os.environ.get("QWEN3_VL_MOE_DOWN_NOSWAP", "0") == "1"
 
 
 @contextlib.contextmanager

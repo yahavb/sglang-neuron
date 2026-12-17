@@ -54,6 +54,8 @@ from sglang_neuron.models.qwen3_vl_moe.fused_gate_up import (
 
 # QWEN3_VL_MOE_DOWN_NOSWAP=1: the down projection with the activation stationary, experts summed in PSUM
 DOWN_NOSWAP_ENV = "QWEN3_VL_MOE_DOWN_NOSWAP"
+# QWEN3_VL_MOE_FUSED_GATE_UP=1: gate and up as one swap-mode projection (2I <= 128 only)
+FUSED_GATE_UP_ENV = "QWEN3_VL_MOE_FUSED_GATE_UP"
 
 
 def _selective_expert_moe_tkg(
@@ -258,6 +260,7 @@ def _selective_expert_moe_tkg(
         broadcast_token_affinity(expert_affinity_sb, gathered_affinities_sb, global_token_idx, dims, sbm)
 
         noswap_down = os.environ.get(DOWN_NOSWAP_ENV, "0") == "1"
+        fused_gate_up = os.environ.get(FUSED_GATE_UP_ENV, "0") == "1"
         if noswap_down:
             kernel_assert(
                 params.expert_params.expert_affinities_scaling_mode == ExpertAffinityScaleMode.POST_SCALE,
@@ -346,17 +349,37 @@ def _selective_expert_moe_tkg(
                     clipping_bound=params.quant_params.clipping_bound,
                 )
 
-            gate_tile_info = fused_gate_up_swap(
-                hidden=input_sb.slice(dim=1, start=global_token_idx, end=global_token_idx + 1),
-                output=gate_up_output.slice(dim=2, start=expert_k_idx, end=expert_k_idx + 1),
-                gate_up_w=initial_gate_proj_weights.select(dim=0, index=expert_id_scalar_offset),
-                params=params,
-                dims=dims,
-                sbm=sbm,
-                affinity=expert_affinity_sb.slice(dim=1, start=expert_k_idx, end=expert_k_idx + 1)
-                if noswap_down
-                else None,
-            )
+            expert_affinity_view = expert_affinity_sb.slice(dim=1, start=expert_k_idx, end=expert_k_idx + 1)
+            if fused_gate_up:
+                gate_tile_info = fused_gate_up_swap(
+                    hidden=input_sb.slice(dim=1, start=global_token_idx, end=global_token_idx + 1),
+                    output=gate_up_output.slice(dim=2, start=expert_k_idx, end=expert_k_idx + 1),
+                    gate_up_w=initial_gate_proj_weights.select(dim=0, index=expert_id_scalar_offset),
+                    params=params,
+                    dims=dims,
+                    sbm=sbm,
+                    affinity=expert_affinity_view if noswap_down else None,
+                )
+            else:
+                gate_tile_info = process_gate_up_projection(
+                    hidden=input_sb.slice(dim=1, start=global_token_idx, end=global_token_idx + 1),
+                    output=gate_up_output.slice(dim=2, start=expert_k_idx, end=expert_k_idx + 1),
+                    params=params,
+                    dims=dims,
+                    sbm=sbm,
+                    share_memory_scope=True,
+                )
+                if noswap_down:
+                    # the swap path writes silu(gate) * up as bf16: apply this expert's routing weight in place
+                    act_v = gate_up_output.slice(dim=0, start=0, end=dims.I).select(dim=1, index=0).slice(
+                        dim=1, start=expert_k_idx, end=expert_k_idx + 1
+                    )
+                    nisa.tensor_scalar(
+                        dst=act_v,
+                        data=act_v,
+                        op0=nl.multiply,
+                        operand0=expert_affinity_view.slice(dim=0, start=0, end=dims.I),
+                    )
 
             if noswap_down:
                 noswap_down_accumulate(
