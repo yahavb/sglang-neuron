@@ -84,6 +84,16 @@ class FusedExpertsMoE(SparseMoE):
 
         set_weight_loader(self.gate_up_weight, SafetensorsWeightLoader(transform=gate_up))
         set_weight_loader(self.down_weight, SafetensorsWeightLoader(transform=down))
+        self.router_t = os.environ.get(FUSED_ENV, "0") == "1"
+        if self.router_t:
+            # the fused decode kernel takes the router as [H, E]: store it so in both graphs (they share one device
+            # copy), instead of transposing it on every decode step
+            e, h = self.router_weight.shape
+            self.router_weight = nn.Parameter(torch.empty(h, e, dtype=self.router_weight.dtype))
+            set_weight_loader(self.router_weight, SafetensorsWeightLoader(transform=lambda s, rank: s[0][:].t().contiguous()))
+
+    def router_logits(self, x):
+        return x @ self.router_weight if self.router_t else super().router_logits(x)
 
     def forward(self, x, real=None):
         if not self.selective:
@@ -142,11 +152,6 @@ class Qwen3VLMoeTextGraph(Qwen3MoeGraph):
                 raise ValueError(f"{FUSED_ENV}=1 runs the selective kernel: set {SELECTIVE_ENV}=1 and --ep-size 1")
             for layer in self.layers:
                 layer.mlp.__class__ = FusedBlockMoE
-                # the kernel takes the router as [H, E]: store it so, instead of transposing it on every decode step
-                e, h = layer.mlp.router_weight.shape
-                router_t = nn.Parameter(torch.empty(h, e, dtype=layer.mlp.router_weight.dtype), requires_grad=False)
-                set_weight_loader(router_t, SafetensorsWeightLoader(transform=lambda s, rank: s[0][:].t().contiguous()))
-                layer.mlp.router_weight = router_t
                 layer.post_attention_layernorm = _NormedInput(layer.post_attention_layernorm)
                 object.__setattr__(layer.mlp, "norm", layer.post_attention_layernorm)
 
