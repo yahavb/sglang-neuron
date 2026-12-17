@@ -9,7 +9,8 @@ torch-neuronx's ``TORCH_NEURONX_NEFF_CACHE_DIR`` and ``TORCH_NEURONX_HLO_CACHE_D
 
 The kernel sources (``kernel_sources``) are each plugin file that mentions nki or a kernel library (nkilib); each
 plugin module a kernel's code imports, directly or through other plugin modules (its code runs inside the trace; the
-imports of a file that only calls kernels are host code and are not followed); and every file of a vendored kernel
+imports of a file that only calls kernels are host code and are not followed), but the host-only modules
+(``HOST_ONLY_MODULES``: the step runtime, which runs no code inside a trace); and every file of a vendored kernel
 tree (a model's ``kernels/`` package, ``VENDORED_KERNELS``) but the repository's records beside it
 (``is_kernel_record``: its Markdown and file manifests, which the wheel does not ship, so a checkout and an install of
 the same commit stamp alike). The match errs wide on purpose: a file
@@ -53,6 +54,13 @@ KERNEL_RECORDS = ("MANIFEST.json", "SHARED_MANIFEST.json")
 # this module, in any checkout: it names nki in its own match, and builds no kernel
 THIS_MODULE = Path("sglang_neuron") / "backend" / "compile_cache.py"
 PLUGIN_ROOT = Path(__file__).resolve().parents[2]
+# host-only modules: their code never runs inside a graph's trace (they build a step's inputs, launch the compiled
+# graphs and read their outputs), so an edit to them changes no NEFF. Their imports are still followed, so a module only
+# they reach still counts; they are not stamped themselves, and a host-only change keeps the compile cache.
+HOST_ONLY_MODULES = (
+    Path("sglang_neuron") / "model_executor" / "graph_runner.py",
+    Path("sglang_neuron") / "model_executor" / "async_execution.py",
+)
 
 
 def kernel_library_versions() -> List[str]:
@@ -143,7 +151,7 @@ def kernel_sources(root: Path = PLUGIN_ROOT) -> List[Path]:
                 reached.add(module)
                 if vendored(module) is None:
                     kernels.append(module)
-    return sorted(sources | reached)
+    return sorted(path for path in sources | reached if path.relative_to(root) not in HOST_ONLY_MODULES)
 
 
 def kernel_sources_digest(root: Path = PLUGIN_ROOT, libraries: Optional[Iterable[str]] = None) -> str:
