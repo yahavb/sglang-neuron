@@ -20,6 +20,8 @@ import re
 CONFIG, DEBUG, INTERNAL, BENCHMARK = "config", "debug", "internal", "benchmark"
 
 KNOBS: dict = {
+    # the decode graphs' smaller context rungs (model_executor.graph_runner.BucketConfig.build)
+    "SGLANG_NEURON_DECODE_CONTEXTS": CONFIG,
     # the device sampler
     "SGLANG_NEURON_SAMPLER": CONFIG,
     "SGLANG_NEURON_MAX_TOP_LOGPROBS": CONFIG,
