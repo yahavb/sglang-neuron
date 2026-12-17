@@ -37,6 +37,18 @@ ATTN_FUSED_NORM_ENV = "QWEN3_VL_MOE_ATTN_FUSED_NORM"
 T_LAYOUT_ENV = "QWEN3_VL_MOE_T_LAYOUT"
 
 
+def t_layout_enabled() -> bool:
+    """The decode residual stream is in the inter-layer layout. Torch sees it as a flat [1, H * B] tensor (a 4-d view
+    with a last dim of B = 1 makes the all-reduce and the residual adds move 2-byte pieces); it becomes the kernels'
+    [128, lnc, H // lnc // 128, B] only at a kernel call, a free reshape."""
+    return os.environ.get(ATTN_FUSED_NORM_ENV, "0") == "1" and os.environ.get(T_LAYOUT_ENV, "0") == "1"
+
+
+def inter_layer_4d(flat, hidden_size: int):
+    lnc = get_logical_nc_config()
+    return flat.reshape(128, lnc, hidden_size // lnc // 128, -1)
+
+
 class RMSNorm(nn.Module):
     def __init__(self, size: int, eps: float):
         super().__init__()
@@ -147,9 +159,9 @@ class Attention(nn.Module):
     def decode(self, x, cos, sin, inputs, norm=None):
         """``norm``: the layer's input RMSNorm, applied by the kernel to the raw ``x`` (else ``x`` is already normed).
         A 4-d ``x`` is the residual stream in the kernels' inter-layer layout; the result is then in it too."""
-        transposed = x.dim() == 4
+        transposed = norm is not None and t_layout_enabled()
         out = attention_decode_paged(
-            x if transposed else x.unsqueeze(1),
+            inter_layer_4d(x, self.o_weight.shape[1]) if transposed else x.unsqueeze(1),
             transposed=transposed,
             rms_gamma=None if norm is None else norm.weight.reshape(1, -1),
             rms_eps=None if norm is None else norm.eps,
@@ -167,6 +179,8 @@ class Attention(nn.Module):
             softmax_scale=self.scaling,
             w_out=self.o_weight,
         )
+        if transposed:
+            out = out.reshape(1, -1)
         return neuron_collectives.all_reduce(self.attn_tp_group, out)
 
 
@@ -264,10 +278,10 @@ class TransformerForCausalLM(nn.Module):
                                          kv_heads=attn.num_kv_heads, q_heads=attn.num_heads,
                                          page=first["block_size"])
             fused_norm = os.environ.get(ATTN_FUSED_NORM_ENV, "0") == "1"
-            t_layout = fused_norm and os.environ.get(T_LAYOUT_ENV, "0") == "1"
+            t_layout = t_layout_enabled()
             if t_layout:
-                lnc = get_logical_nc_config()
-                hidden = to_inter_layer(hidden, lnc)
+                h_size = hidden.shape[-1]
+                hidden = to_inter_layer(hidden, get_logical_nc_config()).reshape(1, -1)
             for layer in self.layers:
                 if fused_norm:
                     def attend(x, norm, a=layer.self_attn):
@@ -279,7 +293,7 @@ class TransformerForCausalLM(nn.Module):
                         return a.decode(x, cos, sin, inputs)
                 hidden = layer(hidden, attend)
             if t_layout:
-                hidden = from_inter_layer(hidden)
+                hidden = from_inter_layer(inter_layer_4d(hidden, h_size))
         else:
             for layer in self.layers:
                 md = attn_metadata[layer.self_attn.name]

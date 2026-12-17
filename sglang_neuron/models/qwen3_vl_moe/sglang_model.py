@@ -136,13 +136,19 @@ class FusedBlockMoE(FusedExpertsMoE):
 
     def forward(self, x, real=None):
         from sglang_neuron.models.qwen3_vl_moe import selective
+        from sglang_neuron.models.transformer.model import inter_layer_4d, t_layout_enabled
         from sglang_neuron.parallel import collectives as neuron_collectives
 
+        transposed = t_layout_enabled()
+        flat = x
+        if transposed:
+            x = inter_layer_4d(flat, self.norm.weight.numel())
         out = selective.fused_moe_block(x, gamma=self.norm.weight, eps=self.norm.eps, router_weight_t=self.router_weight,
                                         gate_up=self.gate_up_weight, down=self.down_weight, top_k=self.top_k,
                                         norm_topk_prob=self.norm_topk_prob,
-                                        # a 4-d x is the residual stream in the kernels' inter-layer layout
-                                        transposed=x.dim() == 4)
+                                        transposed=transposed)
+        if transposed:
+            out = out.reshape(flat.shape)
         return neuron_collectives.all_reduce(self.attn_tp_group, out)
 
 
