@@ -494,6 +494,10 @@ def _check_plugin_env(server_args) -> None:
     profiling.refuse_overlap(_int(server_args, "tp_size"), _int(server_args, "pp_size"))
     envs.profile_device_mode()
     envs.mla_pool_layout()
+    envs.decode_contexts()
+    envs.fresh_prefill_table()
+    envs.multi_req_prefill_rows()
+    envs.muse_glimmer_tkg_attn()
     pp_boundary_dump.send_count()
 
 

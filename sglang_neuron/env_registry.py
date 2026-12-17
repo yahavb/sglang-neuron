@@ -22,6 +22,15 @@ CONFIG, DEBUG, INTERNAL, BENCHMARK = "config", "debug", "internal", "benchmark"
 KNOBS: dict = {
     # the device sampler
     "SGLANG_NEURON_SAMPLER": CONFIG,
+    # several whole fresh prompts in one prefill forward (envs.multi_req_prefill_rows)
+    "SGLANG_NEURON_MULTI_REQ_PREFILL": CONFIG,
+    "SGLANG_NEURON_MULTI_REQ_PREFILL_ROWS": CONFIG,
+    # shorter decode contexts beside the whole one (envs.decode_contexts)
+    "SGLANG_NEURON_DECODE_CONTEXTS": CONFIG,
+    # a one-page block table for a prefill with no cached prefix (envs.fresh_prefill_table)
+    "SGLANG_NEURON_FRESH_PREFILL_TABLE": CONFIG,
+    # Muse-Glimmer's decode attention through nkilib (envs.muse_glimmer_tkg_attn)
+    "SGLANG_NEURON_MUSE_GLIMMER_TKG_ATTN": CONFIG,
     "SGLANG_NEURON_MAX_TOP_LOGPROBS": CONFIG,
     # GPT-OSS's expert numeric format (models/gpt_oss/config.expert_format)
     "SGLANG_NEURON_GPT_OSS_EXPERTS": CONFIG,

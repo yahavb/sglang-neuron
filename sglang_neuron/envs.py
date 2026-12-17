@@ -82,3 +82,57 @@ def deepseek_v2_max_context(default: int, environ=os.environ) -> int:
     if not raw.strip().isdigit() or int(raw) <= 0:
         raise ValueError(f"SGLANG_NEURON_DSV2_MAX_CONTEXT={raw!r}: set a positive token count, or leave it unset")
     return int(raw)
+
+
+def multi_req_prefill_rows(environ=os.environ) -> int:
+    """SGLANG_NEURON_MULTI_REQ_PREFILL=1: a prefill forward carries up to SGLANG_NEURON_MULTI_REQ_PREFILL_ROWS (default
+    16) whole fresh prompts (no cached prefix, none chunked) packed back to back into the chunk's token bucket, each
+    attending only to its own tokens (models that declare ``multi_request_prefill``). Returns the row count, 0 when off
+    (the default: one request per prefill forward)."""
+    raw = (environ.get("SGLANG_NEURON_MULTI_REQ_PREFILL") or "0").strip()
+    if raw not in ("0", "1"):
+        raise ValueError(f"SGLANG_NEURON_MULTI_REQ_PREFILL={raw!r}: set 1 or 0, or leave it unset")
+    if raw == "0":
+        return 0
+    rows = (environ.get("SGLANG_NEURON_MULTI_REQ_PREFILL_ROWS") or "16").strip()
+    if not rows.isdigit() or int(rows) < 1:
+        raise ValueError(f"SGLANG_NEURON_MULTI_REQ_PREFILL_ROWS={rows!r}: set a positive row count, or leave it unset")
+    return int(rows)
+
+
+def decode_contexts(environ=os.environ) -> list:
+    """SGLANG_NEURON_DECODE_CONTEXTS (a comma list of token counts, e.g. "512,1024"): decode graphs over these shorter
+    contexts beside the whole one (--context-length), each rounded up to whole LNC x P_MAX tiles; a decode step takes
+    the smallest that holds its longest row, so a batch of short rows reads (and masks) a short table instead of the
+    whole context. Every listed context costs one more decode graph per batch bucket. Unset: the model's own rule (the
+    whole context, or its quarter and half for models with decode_context_ladder)."""
+    raw = (environ.get("SGLANG_NEURON_DECODE_CONTEXTS") or "").strip()
+    if not raw:
+        return []
+    out = []
+    for part in raw.split(","):
+        part = part.strip()
+        if not part.isdigit() or int(part) <= 0:
+            raise ValueError(f"SGLANG_NEURON_DECODE_CONTEXTS={raw!r}: set a comma list of positive token counts, or "
+                             f"leave it unset")
+        out.append(int(part))
+    return out
+
+
+def fresh_prefill_table(environ=os.environ) -> bool:
+    """SGLANG_NEURON_FRESH_PREFILL_TABLE=1: a prefill forward with no cached prefix (every packed forward under
+    SGLANG_NEURON_MULTI_REQ_PREFILL, and a prompt's first chunk) runs a graph whose block table is one page instead of
+    the whole context's: its attention gathers and masks no empty prior. A prefill with a cached prefix keeps the whole
+    table. One more prefill graph per token bucket. Models that declare multi_request_prefill only."""
+    raw = (environ.get("SGLANG_NEURON_FRESH_PREFILL_TABLE") or "0").strip()
+    if raw not in ("0", "1"):
+        raise ValueError(f"SGLANG_NEURON_FRESH_PREFILL_TABLE={raw!r}: set 1 or 0, or leave it unset")
+    return raw == "1"
+
+
+def muse_glimmer_tkg_attn(environ=os.environ) -> bool:
+    """SGLANG_NEURON_MUSE_GLIMMER_TKG_ATTN=1: Muse-Glimmer's decode attention through nkilib's attention_block_tkg
+    (models/muse_glimmer/graph.py). Off: the PyTorch decode."""
+    from sglang_neuron import env_registry
+
+    return env_registry.zero_or_one("SGLANG_NEURON_MUSE_GLIMMER_TKG_ATTN", environ)
