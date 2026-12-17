@@ -56,3 +56,27 @@ def column_tiled_gate_up():
     finally:
         moe_tkg_mod.MLPParameters, sel_mod.process_gate_up_projection = real_params, real_gate_up
         gate_up_mod._DGE_MODE_NONE = real_dge
+
+
+FUSED_ENV = "QWEN3_VL_MOE_FUSED_GATE_UP"
+
+
+def fused_enabled() -> bool:
+    return os.environ.get(FUSED_ENV, "0") == "1"
+
+
+@contextlib.contextmanager
+def fused_gate_up():
+    """While tracing: moe_tkg's selective path runs the vendored expert loop (selective_expert_fused.py) whose gate
+    and up are one fused lhs/rhs-swap projection per expert (fused_gate_up.py). Needs 2I <= 128 (TP16)."""
+    from nkilib.core.moe.moe_tkg import moe_tkg as moe_tkg_mod
+
+    from sglang_neuron.models.qwen3_vl_moe import selective_expert_fused
+
+    real = moe_tkg_mod._selective_expert_moe_tkg
+    print("KMM fused gate/up: tracing with the patch", file=sys.stderr, flush=True)
+    moe_tkg_mod._selective_expert_moe_tkg = selective_expert_fused._selective_expert_moe_tkg
+    try:
+        yield
+    finally:
+        moe_tkg_mod._selective_expert_moe_tkg = real

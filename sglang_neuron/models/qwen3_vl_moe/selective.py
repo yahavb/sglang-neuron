@@ -51,7 +51,13 @@ def _moe_block_tkg_selective(inp, gamma, router_weights, expert_gate_up_weights,
 
     from sglang_neuron.models.qwen3_vl_moe import kmm
 
-    with kmm.column_tiled_gate_up() if kmm.enabled() else contextlib.nullcontext():
+    if kmm.fused_enabled():
+        patch = kmm.fused_gate_up()
+    elif kmm.enabled():
+        patch = kmm.column_tiled_gate_up()
+    else:
+        patch = contextlib.nullcontext()
+    with patch:
         return moe_block_tkg(
             inp=inp, gamma=gamma, router_weights=router_weights,
             expert_gate_up_weights=expert_gate_up_weights, expert_down_weights=expert_down_weights,

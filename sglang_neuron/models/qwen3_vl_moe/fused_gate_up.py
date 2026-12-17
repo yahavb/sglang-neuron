@@ -1,0 +1,89 @@
+"""One fused lhs/rhs-swap gate+up projection for one selected expert at T = 1 (selective decode).
+
+nkilib's swap path runs gate and up as two projections: per 128-row H tile one weight load and one
+LDWEIGHTS+MATMUL for gate [128 H, I] and another for up. When 2I <= 128 (TP16 here: I = 48 a rank) both fit in one
+stationary tile. The expert's weights are stored [H, 2, I], so for one H row gate and up are adjacent: one DMA loads
+the whole H shard as [128, H1_shard, 2I], one matmul per H tile accumulates [2I, T] in PSUM (rows 0:I gate,
+I:2I up). Gate and up then sit on different partitions; a PE transpose to [T, 2I] puts them side by side in the free
+dim, the two LNC shards exchange one [T, 2I] partial sum, silu(gate) * up runs on [T, I], and a second transpose
+writes [I, T] where the unchanged swap-mode down projection reads it."""
+
+import nki.isa as nisa
+import nki.language as nl
+from nkilib.core.moe.moe_tkg.mlp_tkg_constants import MLPTKGConstants
+from nkilib.core.moe.moe_tkg.mlp_tkg_gate_up_projection import _clamp_lower_upper_limit
+from nkilib.core.utils.kernel_assert import kernel_assert
+from nkilib.core.utils.kernel_helpers import get_nl_act_fn_from_type
+
+
+def fused_gate_up_swap(hidden, output, gate_up_w, params, dims, sbm):
+    """hidden [H0, T, H1_shard] (pre-sharded); output [I0, nI, T]; gate_up_w [H, 2, I] in HBM for one expert."""
+    H0, T, I, H1s = dims.H0, dims.T, dims.I, dims.H1_shard
+    kernel_assert(2 * I <= dims._pmax, f"fused gate/up needs 2I <= {dims._pmax}, got I = {I}")
+    kernel_assert(T == 1, "fused gate/up is written for T = 1")
+    kernel_assert(not params.skip_gate_proj, "fused gate/up needs a gate projection")
+    kernel_assert(not params.quant_params.is_quant(), "fused gate/up is bf16 only")
+    kernel_assert(params.bias_params.gate_proj_bias_tensor is None, "fused gate/up has no bias support")
+    kernel_assert(H0 * H1s == dims.H_per_shard, "fused gate/up expects H_per_shard = H0 * H1_shard")
+    prefix = sbm.get_name_prefix()
+    auto = sbm.is_auto_alloc()
+
+    # One weight load: this shard's H rows of [H, 2, I] → SBUF [H0, H1_shard, 2, I] (h = h0 * H1_shard + h1).
+    h_offset = dims.H1_offset * H0
+    w_view = gate_up_w.slice(dim=0, start=h_offset, end=h_offset + dims.H_per_shard).reshape_dim(
+        dim=0, shape=(H0, H1s)
+    )
+    w_sb = sbm.alloc_stack((H0, H1s, 2, I), dtype=gate_up_w.dtype, name="fgu_w", buffer=nl.sbuf)
+    nisa.dma_copy(dst=w_sb, src=w_view, dge_mode=nisa.dge_mode.hwdge)
+    w_flat = w_sb.flatten_dims(2, 3)  # [H0, H1_shard, 2I]
+
+    gu_sb = sbm.alloc_stack((2 * I, T), dtype=nl.float32, name="fgu_sb", buffer=nl.sbuf, align=4)
+    gu_t = sbm.alloc_stack((T, 2 * I), dtype=nl.float32, name="fgu_t", buffer=nl.sbuf, align=4)
+    gu_recv = None
+    if dims.num_shards > 1:
+        gu_recv = sbm.alloc_stack((T, 2 * I), dtype=nl.float32, name="fgu_recv", buffer=nl.sbuf, align=4)
+    tiles = MLPTKGConstants.calculate_gate_up_tiles(params, dims, sbm, True)
+
+    def psum(shape, bank, name):
+        return nl.ndarray(
+            shape,
+            dtype=nl.float32,
+            buffer=nl.psum,
+            name=f"{prefix}{name}",
+            address=None if auto else (0, bank * dims._psum_fmax * 4),
+        )
+
+    # One LDWEIGHTS+MATMUL per 128-row H tile: [128 H, 2I] stationary, [128 H, T] moving → [2I, T].
+    gu_ps = psum((dims._pmax, dims._psum_fmax), 0, "fgu_psum")
+    h1_dim = dims.hidden_layout.get_h1_dim()
+    for h1 in range(H1s):
+        nisa.nc_matmul(gu_ps[0 : 2 * I, 0:T], w_flat.select(dim=1, index=h1), hidden.select(dim=h1_dim, index=h1))
+    nisa.tensor_copy(dst=gu_sb, src=gu_ps[0 : 2 * I, 0:T])
+
+    # [2I, T] → [T, 2I]: gate and up side by side on the same partitions.
+    tp1 = psum((T, 2 * I), 1, "fgu_tp1")
+    nisa.nc_transpose(dst=tp1, data=gu_sb)
+    nisa.tensor_copy(dst=gu_t, src=tp1)
+
+    if dims.num_shards > 1:
+        nisa.sendrecv(
+            src=gu_t,
+            dst=gu_recv,
+            send_to_rank=(1 - dims.shard_id),
+            recv_from_rank=(1 - dims.shard_id),
+            pipe_id=0,
+        )
+        nisa.tensor_tensor(dst=gu_t, data1=gu_t, data2=gu_recv, op=nl.add)
+
+    gate_v = gu_t.slice(dim=1, start=0, end=I)
+    up_v = gu_t.slice(dim=1, start=I, end=2 * I)
+    _clamp_lower_upper_limit(gate_v, params.gate_clamp_lower_limit, params.gate_clamp_upper_limit)
+    nisa.activation(dst=gate_v, op=get_nl_act_fn_from_type(params.activation_fn), data=gate_v, scale=1.0)
+    _clamp_lower_upper_limit(up_v, params.up_clamp_lower_limit, params.up_clamp_upper_limit)
+    nisa.tensor_tensor(dst=up_v, data1=gate_v, data2=up_v, op=nl.multiply)
+
+    # [T, I] → [I, T] into the layout the swap-mode down projection reads.
+    tp2 = psum((I, T), 2, "fgu_tp2")
+    nisa.nc_transpose(dst=tp2, data=up_v)
+    nisa.tensor_copy(dst=output.slice(dim=0, start=0, end=I).select(dim=1, index=0), src=tp2)
+    return tiles
