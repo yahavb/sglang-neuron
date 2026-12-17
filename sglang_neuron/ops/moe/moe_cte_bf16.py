@@ -24,9 +24,13 @@ from torch import Tensor
 
 from sglang_neuron.backend.stack import wrap_nki
 from sglang_neuron.ops.moe.moe_blockwise import build_blockwise_mapping
+from sglang_neuron.ops.moe import moe_cte_reuse_flag
 from sglang_neuron.ops.moe.swiglu import swiglu_mlp
 from sglang_neuron.utils.hardware_config import get_logical_nc_config
 from sglang_neuron.utils.neuron_utils import can_run_kernel
+
+# the kernel leaves the last block's weight-reuse flag unwritten (moe_cte_reuse_flag)
+moe_cte_reuse_flag.apply()
 
 # tokens per block: the kernel's tile of 128 rows
 BLOCK_SIZE = 128
