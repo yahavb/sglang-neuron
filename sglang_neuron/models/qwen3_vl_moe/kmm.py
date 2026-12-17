@@ -22,7 +22,8 @@ def enabled() -> bool:
 @contextlib.contextmanager
 def column_tiled_gate_up():
     """While tracing: MLPParameters built by moe_tkg get use_tkg_gate_up_proj_column_tiling=True, and the selective
-    impl's gate/up call drops share_memory_scope, which the column-tiling path does not take."""
+    impl's gate/up call drops share_memory_scope (the column-tiling path does not take it) and turns the flag back on (the
+    selective impl clears it before its expert loop)."""
     from nkilib.core.moe.moe_tkg import moe_tkg as moe_tkg_mod
     from nkilib.core.moe.moe_tkg import selective_expert_impl as sel_mod
 
@@ -36,6 +37,8 @@ def column_tiled_gate_up():
 
     def gate_up(*args, **kwargs):
         kwargs["share_memory_scope"] = False
+        # _selective_expert_moe_tkg resets the flag to False before its expert loop: set it again per call
+        kwargs["params"].use_tkg_gate_up_proj_column_tiling = True
         print("KMM column tiling: gate/up call patched", file=sys.stderr, flush=True)
         return real_gate_up(*args, **kwargs)
 
