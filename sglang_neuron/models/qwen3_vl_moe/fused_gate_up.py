@@ -8,12 +8,17 @@ I:2I up). Gate and up then sit on different partitions; a PE transpose to [T, 2I
 dim, the two LNC shards exchange one [T, 2I] partial sum, silu(gate) * up runs on [T, I], and a second transpose
 writes [I, T] where the unchanged swap-mode down projection reads it."""
 
+import os
+import sys
+
 import nki.isa as nisa
 import nki.language as nl
 from nkilib.core.moe.moe_tkg.mlp_tkg_constants import MLPTKGConstants
 from nkilib.core.moe.moe_tkg.mlp_tkg_gate_up_projection import _clamp_lower_upper_limit
 from nkilib.core.utils.kernel_assert import kernel_assert
 from nkilib.core.utils.kernel_helpers import get_nl_act_fn_from_type
+
+DOWN_LOAD_SCALAR_ENV = "QWEN3_VL_MOE_DOWN_LOAD_SCALAR"
 
 
 def fused_gate_up_load(gate_up_w, dims, sbm, name="fgu_w"):
@@ -194,7 +199,10 @@ def batched_experts_t1(hidden, expert_idx, token_idx, gate_up_all, down_all, aff
             address=None if auto else (0, bank * n * 4),
         )
 
-    # every load in flight before any compute
+    # every load in flight before any compute. QWEN3_VL_MOE_DOWN_LOAD_SCALAR=1: the down loads go out on the Scalar
+    # engine's hardware DGE queue, so they run alongside the gate/up loads on the Sync queue instead of behind them
+    dn_kw = {"engine": nisa.engine.scalar} if os.environ.get(DOWN_LOAD_SCALAR_ENV, "0") == "1" else {}
+    print(f"KMM batched trace: down_load_scalar={int(bool(dn_kw))}", file=sys.stderr, flush=True)
     gu_w, dn_w = [], []
     for j in range(P):
         dn_w.append(sbm.alloc_stack((W, Hs), dtype=down_all.dtype, name=f"bx_dn_{j}", buffer=nl.sbuf))
@@ -207,6 +215,7 @@ def batched_experts_t1(hidden, expert_idx, token_idx, gate_up_all, down_all, aff
             dst=dn_w[k // 2].slice(dim=0, start=r, end=r + I),
             src=down_all.select(dim=0, index=off_k).slice(dim=1, start=off, end=off + Hs),
             dge_mode=nisa.dge_mode.hwdge,
+            **dn_kw,
         )
 
     # gate/up: [1, K * 2I] over PSUM banks 0.. (per_bank experts a bank)
