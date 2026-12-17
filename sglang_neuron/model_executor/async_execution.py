@@ -351,6 +351,12 @@ class PendingSample:
         self._cpu = None
         self._refused = None
         self.top_logprobs_nums = ()
+        # a check that may relaunch the step (the prefill block ladder, graph_runner._run_laddered_prefill): (keys, fn).
+        # The outputs ``keys`` are read with the tokens into ``checked``; resolve() then runs ``fn(self)`` once on the
+        # scheduler thread, whose replacement PendingSample (or None) becomes the step's result
+        self.relaunch = None
+        self.checked = {}
+        self.replaced = False
         # the token relay reaches the step's readback through its token vector (_TokenGroup.cpu); a weak reference, so
         # a dropped sample still leaves _pending_samples
         outputs["token_ids"].neuron_pending = weakref.ref(self)
@@ -368,6 +374,8 @@ class PendingSample:
             reads = [key for key in wanted if key in self.outputs and (self._cpu is None or key not in self._cpu)]
             if self._cpu is None:
                 reads.insert(0, "token_ids")
+                if self.relaunch is not None and self.assemble is None:
+                    reads += [key for key in self.relaunch[0] if key in self.outputs]
             if reads:
                 from sglang_neuron.backend import device_io
 
@@ -383,6 +391,8 @@ class PendingSample:
                 else:
                     host = dict(zip(reads, device_io.readback_many([self.outputs[key] for key in reads],
                                                                    self.launch_event)))
+                    if self.relaunch is not None:
+                        self.checked.update((key, host.pop(key)) for key in self.relaunch[0] if key in host)
                 if self._cpu is None:
                     import torch
 
@@ -400,7 +410,9 @@ class PendingSample:
                         else:
                             refuse_invalid_token_ids(self._cpu["tokens"], self.vocab_size)
                         # the token relay's host copy of the step's tokens (_TokenGroup.cpu), only of a step that passed
-                        self.outputs["token_ids"].neuron_host_tokens = self._cpu["tokens"]
+                        # (and, with a relaunch check, once resolve() has kept or replaced them)
+                        if self.relaunch is None:
+                            self.outputs["token_ids"].neuron_host_tokens = self._cpu["tokens"]
                     except RuntimeError as exc:
                         self._refused = exc
                 self._cpu.update((key, value[:self.n_real]) for key, value in host.items())
@@ -412,6 +424,30 @@ class PendingSample:
                         f"this model's sampled output carries no {key!r}; admission "
                         "(sampling.validate_device_sampling_request) must refuse the request")
             return self._cpu
+
+    def resolve(self):
+        """Run the step's relaunch check (``relaunch``) once, on the scheduler thread, so every rank relaunches at the
+        same point of its schedule: before the step's token or KV is first used (its request's first decode,
+        TokenRelay.plan through _TokenGroup.cpu; a later prefill on its KV, graph_runner) and before its result is
+        processed (CompletionEvent.synchronize). It waits for the step's readback. A replacement takes over the step's
+        host outputs, and its device outputs for any output read later."""
+        relaunch = self.relaunch
+        if relaunch is None:
+            return
+        self.materialize(return_logprob=False)
+        replacement = relaunch[1](self)
+        if replacement is not None:
+            replacement.top_logprobs_nums = self.top_logprobs_nums
+            cpu = replacement.materialize(return_logprob=False)
+        with self._lock:
+            vector = self.outputs["token_ids"]
+            if replacement is not None:
+                self.outputs, self.launch_event = replacement.outputs, replacement.launch_event
+                self._cpu, self._refused = dict(cpu), replacement._refused
+                self.replaced = True
+            self.relaunch = None
+            if self._refused is None:
+                vector.neuron_host_tokens = self._cpu["tokens"]
 
 
 def mark_pending(res, pending: PendingSample):
@@ -440,6 +476,7 @@ class CompletionEvent:
         self.run = None  # an inline result: the copy synchronize() runs once on the calling thread
         self.recorded = False
         self.error = None  # the inline copy's failure, raised by every later synchronize() as a future's is
+        self.after = None  # run once on the synchronizing (scheduler) thread after the copy (_copy_result)
 
     def record(self, *args, **kwargs):
         self.recorded = True
@@ -458,6 +495,9 @@ class CompletionEvent:
             raise self.error
         elif self.future is not None:
             self.future.result()
+        after, self.after = self.after, None
+        if after is not None:
+            after()
 
     def query(self):
         if self.run is not None:
@@ -496,6 +536,7 @@ class _TokenGroup:
             ref = getattr(self.tokens, "neuron_pending", None)
             pending = ref() if ref is not None else None
             if pending is not None:
+                pending.resolve()
                 host = pending.materialize(return_logprob=False)["tokens"]
             else:
                 host = getattr(self.tokens, "neuron_host_tokens", None)
@@ -786,6 +827,16 @@ def _copy_result(original_fn, self, return_logprob, return_hidden_states=True):
         take_pending_sample(self, return_logprob)
         original_fn(self, return_logprob, return_hidden_states)
 
+    if pending.relaunch is not None:
+        def after():
+            # the step's relaunch check, on the scheduler thread; a relaunched step's outputs replace the copied ones
+            pending.resolve()
+            if pending.replaced:
+                self.logits_output.neuron_pending_sample = pending
+                take_pending_sample(self, return_logprob)
+                original_fn(self, return_logprob, return_hidden_states)
+
+        event.after = after
     if _inline_results["on"]:
         event.run = copy
     else:

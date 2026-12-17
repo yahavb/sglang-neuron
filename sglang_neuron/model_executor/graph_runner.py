@@ -48,8 +48,9 @@ PREFILL_MOE_NOCHECK_ENV = "SGLANG_NEURON_PREFILL_MOE_NOCHECK"
 def prefill_moe_ladder(environ=None) -> Dict[int, List[tuple]]:
     """Opt-in SGLANG_NEURON_PREFILL_MOE_BLOCKS: a comma list of bucket:max_real:blocks. A prefill chunk of at most max_real
     real tokens in that token bucket runs its moe_cte over only ``blocks`` blocks, a graph of its own (the full block
-    count is the routing's worst case, mostly blocks no token fills). The runtime checks the most blocks any layer
-    filled (the graph's moe_filled) and reruns a chunk that filled more on the bucket's full graph. {bucket: [(max_real,
+    count is the routing's worst case, mostly blocks no token fills). The graph returns the most blocks any layer filled
+    (its moe_filled output), read with the chunk's token, and the runtime reruns a chunk that filled more on the bucket's
+    full graph (NeuronModelRuntime._run_laddered_prefill). {bucket: [(max_real,
     blocks), ...]}, rungs by max_real."""
     raw = (os.environ if environ is None else environ).get(PREFILL_MOE_BLOCKS_ENV, "").strip()
     ladder: Dict[int, List[tuple]] = {}
@@ -789,6 +790,9 @@ class NeuronModelRuntime:
             self._moe_ladder = prefill_moe_ladder() if self.graphs == "prefill" else {}
             self._moe_static_blocks = None
             self._moe_stats = dict(laddered=0, reruns=0, rerun_s=0.0, check_s=0.0, filled_max=0)
+            # weak references to the laddered prefills whose fill check may not have run yet (async execution), in launch
+            # order, the order every rank resolves them in
+            self._moe_open = []
             if self._moe_ladder:
                 logger.info("[neuron] prefill moe_cte block ladder %s (%s)", self._moe_ladder, PREFILL_MOE_BLOCKS_ENV)
         return self._moe_ladder
@@ -1412,6 +1416,7 @@ class NeuronModelRuntime:
         if not getattr(self, "pp_active", False):
             if pp_proxy is not None:
                 raise RuntimeError("a pipeline boundary reached a runtime that is not a pipeline stage")
+            self._resolve_open_prefills(md)
             rung = self._prefill_moe_rung(bucket, md.num_tokens)
             if rung is not None:
                 return self._run_laddered_prefill(md, token_ids, bucket, rung, fb)
@@ -1436,45 +1441,83 @@ class NeuronModelRuntime:
         return None
 
     def _run_laddered_prefill(self, md, token_ids, bucket: int, blocks: int, fb) -> LogitsProcessorOutput:
-        """A prefill on its ladder rung's graph, then the check of the most blocks a layer filled: a chunk that filled
-        more than the rung's blocks ran some of its tokens' experts on no block, so it reruns on the bucket's full graph,
-        which writes the same KV slots and returns the step's result in place of the first run's. Every rank routes the
-        same tokens the same way, so the ranks agree on the rerun (the program-switch fence refuses ranks that do
-        not)."""
+        """A prefill on its ladder rung's graph, which returns the most blocks a layer filled (``moe_filled``). A chunk
+        that filled more than the rung's blocks ran some of its tokens' experts on no block, so it reruns on the
+        bucket's full graph, which writes the same KV slots, and the rerun's result replaces the first run's.
+
+        Under async execution the fill is read with the chunk's token (PendingSample.materialize), off the scheduler's
+        path, and the check runs on the scheduler thread before the chunk's token or KV is first used: at its request's
+        first decode, at a later prefill that may read its KV (one with a cached prefix: a next chunk, or a radix-cache
+        hit), or when its result is processed, whichever comes first (PendingSample.resolve). Every rank routes the same
+        tokens the same way and runs the same schedule, so the ranks agree on the rerun (the program-switch fence
+        refuses ranks that do not)."""
         stats = self._moe_stats
+        sampling_kwargs = self._sampling_kwargs(fb)
         self._moe_static_blocks = blocks
         try:
-            kwargs = self.build_model_inputs(md, token_ids=token_ids, bucket=bucket, **self._sampling_kwargs(fb))
+            kwargs = self.build_model_inputs(md, token_ids=token_ids, bucket=bucket, **sampling_kwargs)
         finally:
             self._moe_static_blocks = None
         res = self._run(kwargs, n_real=1, phase="prefill")
+        stats["laddered"] += 1
         if os.environ.get(PREFILL_MOE_NOCHECK_ENV, "0") == "1":
             # benchmark only: no check, so no rerun (an overflowing chunk keeps wrong expert outputs)
-            stats["laddered"] += 1
             return res
-        t0 = time.perf_counter()
-        filled = int(self.model_graph.moe_filled.cpu()[0])
-        t1 = time.perf_counter()
-        stats["laddered"] += 1
-        stats["check_s"] += t1 - t0
-        stats["filled_max"] = max(stats["filled_max"], filled)
-        if filled > blocks:
-            kwargs = self.build_model_inputs(md, token_ids=token_ids, bucket=bucket, **self._sampling_kwargs(fb))
-            res = self._run(kwargs, n_real=1, phase="prefill")
-            from sglang_neuron.backend import device_io
 
-            device_io.wait_launches()  # the rerun's cost on the device too, for the log (reruns are rare)
+        def check(filled, t0):
+            stats["check_s"] += time.perf_counter() - t0
+            stats["filled_max"] = max(stats["filled_max"], filled)
+            n = stats["laddered"]
+            if n <= 8 or n % 50 == 0:
+                logger.info("[neuron] prefill block ladder: %d laddered prefills, %d reruns (%.1f ms), check %.3f ms "
+                            "mean, this chunk %d real tokens bucket %d blocks %d filled %d (most %d)", n,
+                            stats["reruns"], stats["rerun_s"] * 1e3, stats["check_s"] * 1e3 / n, md.num_tokens,
+                            bucket, blocks, filled, stats["filled_max"])
+            return filled > blocks
+
+        def rerun(t1):
+            out = self._run(self.build_model_inputs(md, token_ids=token_ids, bucket=bucket, **sampling_kwargs),
+                            n_real=1, phase="prefill")
             stats["reruns"] += 1
+            logger.info("[neuron] prefill block ladder rerun: %d real tokens in bucket %d filled more than %d blocks "
+                        "(%d reruns of %d)", md.num_tokens, bucket, blocks, stats["reruns"], stats["laddered"])
+            return out, t1
+
+        pending = getattr(res, "neuron_pending_sample", None)
+        if pending is None:
+            # outputs read at the launch: the check runs here
+            t0 = time.perf_counter()
+            if check(int(res.neuron_sample.pop("moe_filled").reshape(-1)[0]), t0):
+                res, t1 = rerun(t0)
+                stats["rerun_s"] += time.perf_counter() - t1
+            return res
+
+        def relaunch(sample):
+            t0 = time.perf_counter()
+            if not check(int(sample.checked["moe_filled"].reshape(-1)[0]), t0):
+                return None
+            out, t1 = rerun(t0)
+            replacement = out.neuron_pending_sample
+            replacement.materialize(return_logprob=False)  # the rerun's cost on the host's path, for the log
             stats["rerun_s"] += time.perf_counter() - t1
-            logger.info("[neuron] prefill block ladder rerun: %d real tokens in bucket %d filled %d blocks > %d "
-                        "(%d reruns of %d)", md.num_tokens, bucket, filled, blocks, stats["reruns"], stats["laddered"])
-        n = stats["laddered"]
-        if n <= 8 or n % 50 == 0:
-            logger.info("[neuron] prefill block ladder: %d laddered prefills, %d reruns (%.1f ms), flag check %.2f ms "
-                        "mean, this chunk %d real tokens bucket %d blocks %d filled %d (most %d)", n, stats["reruns"],
-                        stats["rerun_s"] * 1e3, stats["check_s"] * 1e3 / n, md.num_tokens, bucket, blocks, filled,
-                        stats["filled_max"])
+            return replacement
+
+        pending.relaunch = (("moe_filled",), relaunch)
+        self._moe_open = [ref for ref in self._moe_open if (p := ref()) is not None and p.relaunch is not None]
+        self._moe_open.append(weakref.ref(pending))
         return res
+
+    def _resolve_open_prefills(self, md) -> None:
+        """Before a prefill with a cached prefix (a next chunk, or a radix-cache hit) launches, the fill checks of the
+        laddered prefills still open, whose KV it may read: a rerun rewrites that KV first."""
+        open_prefills = getattr(self, "_moe_open", None)
+        if not open_prefills or not getattr(md, "cached_seq_len", 0):
+            return
+        self._moe_open = []
+        for ref in open_prefills:
+            pending = ref()
+            if pending is not None:
+                pending.resolve()
 
     # pipeline stage
     def _poison_seam_after_receive(self, cause: str) -> None:

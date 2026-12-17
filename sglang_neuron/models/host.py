@@ -218,19 +218,27 @@ class SampledExecution(nn.Module):
         self.mode = mode
 
     def forward(self, **kwargs):
+        """The sampled outputs, and any other outputs the graph returns with its logits (a ``(logits, {name: tensor})``
+        pair: the prefill block ladder's ``moe_filled``, models/qwen3_moe/sglang_model.Qwen3MoeGraph)."""
         rank = self.group.rank_in_group_tensor
         if self.mode == "greedy":
-            return sampling.greedy_sharded_logits(self.model_graph(**kwargs), self.group, rank, self.vocabulary_size)
+            logits, extra = self._split(self.model_graph(**kwargs))
+            return {**sampling.greedy_sharded_logits(logits, self.group, rank, self.vocabulary_size), **extra}
         temperatures = kwargs.pop("sampling_temperatures")
         seeds = kwargs.pop("sampling_seeds")
         filters = kwargs.pop("sampling_filters", None)
-        logits = self.model_graph(**kwargs)
+        logits, extra = self._split(self.model_graph(**kwargs))
         keys = sampling.noise_row_keys(seeds, sampling.sampled_positions(kwargs["positions"],
                                                                          kwargs["sampling_positions"]))
         if self.mode == "topk_topp":
-            return sampling.sample_filtered_sharded_logits(logits, self.group, rank, self.vocabulary_size,
-                                                           temperatures, keys, filters)
-        return sampling.sample_sharded_logits(logits, self.group, rank, self.vocabulary_size, temperatures, keys)
+            return {**sampling.sample_filtered_sharded_logits(logits, self.group, rank, self.vocabulary_size,
+                                                              temperatures, keys, filters), **extra}
+        return {**sampling.sample_sharded_logits(logits, self.group, rank, self.vocabulary_size, temperatures, keys),
+                **extra}
+
+    @staticmethod
+    def _split(out):
+        return out if isinstance(out, tuple) else (out, {})
 
 
 def sampled_execution(graph: nn.Module, mode: str) -> nn.Module:

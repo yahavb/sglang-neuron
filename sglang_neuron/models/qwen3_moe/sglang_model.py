@@ -37,10 +37,6 @@ class Qwen3MoeGraph(TransformerForCausalLM):
     def __init__(self, config: TransformerConfig, moe: MoEConfig, phase: str):
         self.moe = moe
         super().__init__(config, phase)
-        if phase == "prefill":
-            # the prefill block ladder (SGLANG_NEURON_PREFILL_MOE_BLOCKS): the most blocks any layer's routing filled in
-            # the last laddered step, which the runtime reads to rerun a step whose fill exceeded its graph's blocks
-            self.register_buffer("moe_filled", torch.zeros(1, dtype=torch.int32), persistent=False)
 
     def build_mlp(self, config: TransformerConfig, layer_idx: int) -> nn.Module:
         return SparseMoE(hidden_size=config.hidden_size, num_experts=self.moe.num_experts, top_k=self.moe.top_k,
@@ -77,9 +73,12 @@ class Qwen3MoeGraph(TransformerForCausalLM):
             if layer.post_mlp_layernorm is not None:
                 h = layer.post_mlp_layernorm(h)
             hidden = hidden + h
-        if filled:
-            self.moe_filled.copy_(torch.stack(filled).amax(dim=0))
         hidden = self.norm(hidden.index_select(0, sampling_positions))
+        if filled:
+            # the prefill block ladder (SGLANG_NEURON_PREFILL_MOE_BLOCKS): the most blocks any layer's routing filled,
+            # an output of the step (models/host.SampledExecution), read with its tokens; the runtime reruns a step
+            # whose fill exceeded its graph's blocks
+            return self.lm_head(hidden), {"moe_filled": torch.stack(filled).amax(dim=0)}
         return self.lm_head(hidden)
 
     def mlp_weight_mappings(self, src: str, dst: str) -> dict:
