@@ -24,6 +24,8 @@ KNOBS: dict = {
     "SGLANG_NEURON_DECODE_CONTEXTS": CONFIG,
     # the prefill moe_cte block ladder (model_executor.graph_runner.prefill_moe_ladder)
     "SGLANG_NEURON_PREFILL_MOE_BLOCKS": CONFIG,
+    # benchmark: the ladder without its fill check, to time the check (wrong outputs on an overflow)
+    "SGLANG_NEURON_PREFILL_MOE_NOCHECK": BENCHMARK,
     # the device sampler
     "SGLANG_NEURON_SAMPLER": CONFIG,
     "SGLANG_NEURON_MAX_TOP_LOGPROBS": CONFIG,
