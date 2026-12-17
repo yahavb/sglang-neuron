@@ -115,6 +115,40 @@ def norm_dma_load():
               flush=True)
 
 
+def router_hwdge_enabled() -> bool:
+    """QWEN3_VL_MOE_ROUTER_HWDGE=1: the MoE router's weight load (nkilib router_topk_input_w_load, [H, E] into SBUF) on
+    a hardware DMA queue. nkilib calls nisa.dma_copy without a dge_mode and it lands on the software (GpSimd-driven)
+    queue: the batch-8 decode profile (TP16) shows it as ~25 MB of the 246 MB a core moves there per step (the rest is
+    the attention kernel's K/V cache gathers, which are indirect). The weight is a static view, so hwdge carries it."""
+    return os.environ.get("QWEN3_VL_MOE_ROUTER_HWDGE", "0") == "1"
+
+
+@contextlib.contextmanager
+def router_weight_hwdge():
+    import importlib
+
+    import nki.isa as nisa
+
+    mod = importlib.import_module("nkilib.core.router_topk.router_topk")
+    orig = mod.router_topk_input_w_load
+    proxy = _NisaHwdge(nisa, "router_w")
+
+    def load(*args, **kwargs):
+        # only this function's dma_copy calls see the proxy; the rest of router_topk keeps its own queues
+        mod.nisa = proxy
+        try:
+            return orig(*args, **kwargs)
+        finally:
+            mod.nisa = nisa
+
+    mod.router_topk_input_w_load = load
+    try:
+        yield
+    finally:
+        mod.router_topk_input_w_load = orig
+        print(f"KMM router weight hwdge traced: {proxy.calls} dma_copy -> hwdge", file=sys.stderr, flush=True)
+
+
 def maybe():
     stack = contextlib.ExitStack()
     if norm_dma_enabled():

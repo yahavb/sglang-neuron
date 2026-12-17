@@ -65,7 +65,8 @@ def _moe_block_tkg_selective(inp, gamma, router_weights, expert_gate_up_weights,
     from sglang_neuron.ops.attention import attn_hwdge
 
     norm_dma = attn_hwdge.norm_dma_load() if attn_hwdge.norm_dma_enabled() else contextlib.nullcontext()
-    with patch, norm_dma:
+    router_w = attn_hwdge.router_weight_hwdge() if attn_hwdge.router_hwdge_enabled() else contextlib.nullcontext()
+    with patch, norm_dma, router_w:
         return moe_block_tkg(
             inp=inp, gamma=gamma, router_weights=router_weights,
             expert_gate_up_weights=expert_gate_up_weights, expert_down_weights=expert_down_weights,
