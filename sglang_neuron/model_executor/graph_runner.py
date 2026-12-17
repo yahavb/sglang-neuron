@@ -40,6 +40,7 @@ from sglang_neuron.attention.backend import NeuronForwardMetadata
 from sglang_neuron.model_executor.runtime_init import SCRATCHPAD_PAGE_MB, neuron_device
 
 logger = logging.getLogger(__name__)
+DECODE_CONTEXTS_ENV = "SGLANG_NEURON_DECODE_CONTEXTS"
 
 
 def pp_batch_fingerprint(md, token_ids, rids=None) -> int:
@@ -182,6 +183,13 @@ class BucketConfig:
         tile = _lnc_degree() * P_MAX
         max_model_len = _round_up(max_model_len, tile)
         contexts = sorted({_round_up(max_model_len // q, tile) for q in ((4, 2, 1) if decode_context_ladder else (1,))})
+        # opt-in SGLANG_NEURON_DECODE_CONTEXTS (comma list of tokens): the ladder's smaller rungs, for traffic whose rows
+        # are far below a quarter of --context-length (the decode attention reads its graph's whole context)
+        listed = os.environ.get(DECODE_CONTEXTS_ENV, "").strip()
+        if listed and decode_context_ladder:
+            rungs = {_round_up(int(t), tile) for t in listed.split(",") if t.strip()}
+            contexts = sorted({c for c in rungs if c < max_model_len} | {max_model_len})
+            logger.info("[neuron] decode contexts %s (%s)", contexts, DECODE_CONTEXTS_ENV)
         if kv_shards > 1:
             from sglang_neuron.distributed.decode_context_parallel import decode_context
 
