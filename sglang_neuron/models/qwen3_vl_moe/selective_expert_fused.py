@@ -214,14 +214,28 @@ def _selective_expert_moe_tkg(
         )
         nisa.dma_copy(dst=expert_idx, src=expert_index_input[0 : dims.T, 0 : dims.K])  # indices have to be in SBUF
 
-    expert_affinities_sb = sbm.alloc_stack(
+    eager_aff = getattr(params.expert_params, "expert_affinities_eager", None)
+    use_eager = (
+        eager_aff is not None
+        and os.environ.get(BATCHED_ENV, "0") == "1"
+        and os.environ.get(DOWN_NOSWAP_ENV, "0") == "1"
+        and os.environ.get(FUSED_GATE_UP_ENV, "0") == "1"
+        and T == 1
+    )
+    print(f"KMM selective trace: eager_affinities={int(use_eager)}", file=sys.stderr, flush=True)
+    if eager_aff is not None and not use_eager:
+        kernel_assert(False, "eager affinities need the batched experts at T = 1")
+
+    expert_affinities_sb = None if use_eager else sbm.alloc_stack(
         (dims._pmax, dims.E),
         dtype=expert_affinities.dtype,
         name=f"expert_affinities_sb",
         buffer=nl.sbuf,
     )
     # Load expert affinity
-    if expert_affinities.buffer == nl.sbuf:
+    if use_eager:
+        pass
+    elif expert_affinities.buffer == nl.sbuf:
         nisa.memset(expert_affinities_sb, value=0.0)
         nisa.tensor_copy(dst=expert_affinities_sb[0 : dims.T, 0 : dims.E], src=expert_affinities)
     else:
@@ -233,7 +247,7 @@ def _selective_expert_moe_tkg(
         )
 
     # Gather expert affinities using utility function
-    gathered_affinities_sb = gather_expert_affinities(expert_affinities_sb, expert_idx, dims, sbm)
+    gathered_affinities_sb = None if use_eager else gather_expert_affinities(expert_affinities_sb, expert_idx, dims, sbm)
     params.use_tkg_gate_up_proj_column_tiling = False
     params.use_tkg_down_proj_column_tiling = False
 
@@ -259,13 +273,16 @@ def _selective_expert_moe_tkg(
         global_token_idx = local_token_idx + T_offset
         sbm.set_name_prefix(f"T{global_token_idx}_")
         # Load Expert Affinities per Token using utility function
-        expert_affinity_sb = sbm.alloc_stack(
-            (dims._pmax, dims.K),
-            dtype=expert_affinities.dtype,
-            buffer=nl.sbuf,
-            name=f"expert_affinity_sb",
-        )
-        broadcast_token_affinity(expert_affinity_sb, gathered_affinities_sb, global_token_idx, dims, sbm)
+        if use_eager:
+            expert_affinity_sb = eager_aff  # [1, K]: batched_experts_t1 reads row 0 only
+        else:
+            expert_affinity_sb = sbm.alloc_stack(
+                (dims._pmax, dims.K),
+                dtype=expert_affinities.dtype,
+                buffer=nl.sbuf,
+                name=f"expert_affinity_sb",
+            )
+            broadcast_token_affinity(expert_affinity_sb, gathered_affinities_sb, global_token_idx, dims, sbm)
 
         noswap_down = os.environ.get(DOWN_NOSWAP_ENV, "0") == "1"
         fused_gate_up = os.environ.get(FUSED_GATE_UP_ENV, "0") == "1"

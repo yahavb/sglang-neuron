@@ -59,6 +59,8 @@ def column_tiled_gate_up():
 
 
 FUSED_ENV = "QWEN3_VL_MOE_FUSED_GATE_UP"
+# QWEN3_VL_MOE_EAGER_AFFINITIES=1 (with the batched experts): the router hands the experts kernel its top-k values
+EAGER_ENV = "QWEN3_VL_MOE_EAGER_AFFINITIES"
 
 
 def fused_enabled() -> bool:
@@ -74,10 +76,35 @@ def fused_gate_up():
 
     from sglang_neuron.models.qwen3_vl_moe import selective_expert_fused
 
+    from nkilib.core.moe_block import moe_block_tkg as block_mod
+
     real = moe_tkg_mod._selective_expert_moe_tkg
-    print("KMM fused gate/up: tracing with the patch", file=sys.stderr, flush=True)
+    real_router, real_experts = block_mod._router_topk, block_mod._moe_tkg
+    eager = os.environ.get(EAGER_ENV, "0") == "1"
+    print(f"KMM fused gate/up: tracing with the patch (eager affinities={int(eager)})", file=sys.stderr, flush=True)
     moe_tkg_mod._selective_expert_moe_tkg = selective_expert_fused._selective_expert_moe_tkg
+    if eager:
+        held = {}
+
+        def router(*a, **kw):
+            # one decode token: keep only the top-k values (eager [T, k]); skip the dense [T, E] one-hot scatter
+            if kw.get("expert_index") is not None and kw["expert_index"].shape[0] == 1 and not kw.get("return_eager_affi"):
+                kw.update(return_eager_affi=True, skip_store_expert_affinities=True)
+                out = real_router(*a, **kw)
+                held["eager"] = out[3]
+                print("KMM router: eager top-k affinities, no dense scatter", file=sys.stderr, flush=True)
+                return out
+            return real_router(*a, **kw)
+
+        def experts(*a, **kw):
+            e = held.pop("eager", None)
+            if e is not None and kw.get("expert_affinities_eager") is None:
+                kw["expert_affinities_eager"] = e
+            return real_experts(*a, **kw)
+
+        block_mod._router_topk, block_mod._moe_tkg = router, experts
     try:
         yield
     finally:
         moe_tkg_mod._selective_expert_moe_tkg = real
+        block_mod._router_topk, block_mod._moe_tkg = real_router, real_experts
