@@ -16,8 +16,10 @@ from nkilib.core.utils.kernel_assert import kernel_assert
 from nkilib.core.utils.kernel_helpers import get_nl_act_fn_from_type
 
 
-def fused_gate_up_swap(hidden, output, gate_up_w, params, dims, sbm):
-    """hidden [H0, T, H1_shard] (pre-sharded); output [I0, nI, T]; gate_up_w [H, 2, I] in HBM for one expert."""
+def fused_gate_up_swap(hidden, output, gate_up_w, params, dims, sbm, affinity=None):
+    """hidden [H0, T, H1_shard] (pre-sharded); output [I0, nI, T]; gate_up_w [H, 2, I] in HBM for one expert.
+    affinity: optional [>=I, 1] SBUF view of this expert's routing weight, multiplied into the output (fp32, before the
+    cast) so the down projection can sum experts in PSUM."""
     H0, T, I, H1s = dims.H0, dims.T, dims.I, dims.H1_shard
     kernel_assert(2 * I <= dims._pmax, f"fused gate/up needs 2I <= {dims._pmax}, got I = {I}")
     kernel_assert(T == 1, "fused gate/up is written for T = 1")
@@ -85,5 +87,65 @@ def fused_gate_up_swap(hidden, output, gate_up_w, params, dims, sbm):
     # [T, I] → [I, T] into the layout the swap-mode down projection reads.
     tp2 = psum((I, T), 2, "fgu_tp2")
     nisa.nc_transpose(dst=tp2, data=up_v)
-    nisa.tensor_copy(dst=output.slice(dim=0, start=0, end=I).select(dim=1, index=0), src=tp2)
+    out_v = output.slice(dim=0, start=0, end=I).select(dim=1, index=0)
+    if affinity is None:
+        nisa.tensor_copy(dst=out_v, src=tp2)
+    else:
+        nisa.tensor_scalar(dst=out_v, data=tp2, op0=nl.multiply, operand0=affinity.slice(dim=0, start=0, end=I))
     return tiles
+
+
+def down_psum_banks(dims, sbm, name):
+    """The [1, H_per_shard] fp32 PSUM accumulator for one token's down projection (summed over its K experts)."""
+    n = dims._psum_fmax
+    banks = []
+    for c in range((dims.H_per_shard + n - 1) // n):
+        banks.append(
+            nl.ndarray(
+                (dims._pmax, n),
+                dtype=nl.float32,
+                buffer=nl.psum,
+                name=f"{name}_{c}",
+                address=None if sbm.is_auto_alloc() else (0, (4 + c) * n * 4),
+            )
+        )
+    return banks
+
+
+def noswap_down_accumulate(act, down_w, acc, dims, sbm):
+    """Down projection of one expert with the activation as the stationary operand.
+
+    act [I, 1] (SBUF, affinity already applied) is stationary; this shard's down weight rows [I, H_per_shard] are
+    moving, 512 H columns per matmul, so H_per_shard / 512 matmuls an expert instead of H_per_shard / 128. All K experts
+    accumulate into the same [1, H_per_shard] PSUM (acc), so the per-expert scale-and-add on [H0, H1_shard] goes too.
+    The weight rows are contiguous along H: one hardware-DGE load (the expert index is only known at run time)."""
+    I = act.shape[0]
+    Hs, n = dims.H_per_shard, dims._psum_fmax
+    off = dims.H1_offset * dims.H0
+    w_sb = sbm.alloc_stack((I, Hs), dtype=down_w.dtype, name="fdn_w", buffer=nl.sbuf)
+    nisa.dma_copy(dst=w_sb, src=down_w.slice(dim=1, start=off, end=off + Hs), dge_mode=nisa.dge_mode.hwdge)
+    for c in range(len(acc)):
+        size = min(n, Hs - c * n)
+        nisa.nc_matmul(acc[c][0:1, 0:size], act, w_sb.slice(dim=1, start=c * n, end=c * n + size))
+
+
+def noswap_down_store(acc, out_view, dims, sbm):
+    """[1, H_per_shard] (h = h0 * H1_shard + h1) → out_view [H0, H1_shard]: copy to SBUF, then one PE transpose per
+    h1 (a stride-H1_shard row of 128 values → one column) into one PSUM tile, then one copy."""
+    H0, H1s, Hs, n = dims.H0, dims.H1_shard, dims.H_per_shard, dims._psum_fmax
+    kernel_assert(H0 * H1s == Hs, "noswap down expects H_per_shard = H0 * H1_shard")
+    stage = sbm.alloc_stack((1, Hs), dtype=nl.float32, name="fdn_stage", buffer=nl.sbuf, align=4)
+    for c in range(len(acc)):
+        size = min(n, Hs - c * n)
+        nisa.tensor_copy(dst=stage.slice(dim=1, start=c * n, end=c * n + size), src=acc[c][0:1, 0:size])
+    tp = nl.ndarray(
+        (H0, H1s),
+        dtype=nl.float32,
+        buffer=nl.psum,
+        name=f"{sbm.get_name_prefix()}fdn_tp",
+        address=None if sbm.is_auto_alloc() else (0, 6 * n * 4),
+    )
+    stage_v = stage.reshape_dim(dim=1, shape=(H0, H1s))
+    for h1 in range(H1s):
+        nisa.nc_transpose(dst=tp.slice(dim=1, start=h1, end=h1 + 1), data=stage_v.select(dim=2, index=h1))
+    nisa.tensor_copy(dst=out_view, src=tp)

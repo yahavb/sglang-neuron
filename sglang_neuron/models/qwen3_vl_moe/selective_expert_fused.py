@@ -21,6 +21,7 @@ import nki.language as nl
 
 # common utils
 from nkilib.core.utils.allocator import SbufManager
+from nkilib.core.utils.kernel_assert import kernel_assert
 from nkilib.core.utils.common_types import ExpertAffinityScaleMode, GateUpDim, QuantizationType
 from nkilib.core.utils.kernel_helpers import div_ceil, get_verified_program_sharding_info
 from nkilib.core.utils.logging import get_logger
@@ -42,7 +43,17 @@ from nkilib.core.moe.moe_tkg.moe_tkg_utils import (
 )
 from nkilib.core.moe.moe_tkg.projection_utils import input_norm_load, transpose_store
 
-from sglang_neuron.models.qwen3_vl_moe.fused_gate_up import fused_gate_up_swap
+import os
+
+from sglang_neuron.models.qwen3_vl_moe.fused_gate_up import (
+    down_psum_banks,
+    fused_gate_up_swap,
+    noswap_down_accumulate,
+    noswap_down_store,
+)
+
+# QWEN3_VL_MOE_DOWN_NOSWAP=1: the down projection with the activation stationary, experts summed in PSUM
+DOWN_NOSWAP_ENV = "QWEN3_VL_MOE_DOWN_NOSWAP"
 
 
 def _selective_expert_moe_tkg(
@@ -246,6 +257,14 @@ def _selective_expert_moe_tkg(
         )
         broadcast_token_affinity(expert_affinity_sb, gathered_affinities_sb, global_token_idx, dims, sbm)
 
+        noswap_down = os.environ.get(DOWN_NOSWAP_ENV, "0") == "1"
+        if noswap_down:
+            kernel_assert(
+                params.expert_params.expert_affinities_scaling_mode == ExpertAffinityScaleMode.POST_SCALE,
+                "noswap down folds the POST_SCALE affinity into the activation",
+            )
+            down_acc = down_psum_banks(dims, sbm, f"T{global_token_idx}_fdn_acc")
+
         sbm.open_scope(interleave_degree=memory_safe_degree)
         for expert_k_idx in range(dims.K):
             sbm.set_name_prefix(f"T{global_token_idx}_K{expert_k_idx}_")
@@ -334,39 +353,56 @@ def _selective_expert_moe_tkg(
                 params=params,
                 dims=dims,
                 sbm=sbm,
+                affinity=expert_affinity_sb.slice(dim=1, start=expert_k_idx, end=expert_k_idx + 1)
+                if noswap_down
+                else None,
             )
 
-            # Down projection
-            down_sb = down_output_list[expert_k_idx]
-            process_down_projection(
-                hidden=gate_up_output.slice(dim=2, start=expert_k_idx, end=expert_k_idx + 1),
-                output=down_sb,
-                params=params,
-                dims=dims,
-                gate_tile_info=gate_tile_info,
-                sbm=sbm,
-            )
-
-            if params.expert_params.expert_affinities_scaling_mode == ExpertAffinityScaleMode.POST_SCALE:
-                # Apply affinity and accumulate to SB
-                nisa.tensor_scalar(
-                    dst=down_sb,
-                    data=down_sb,
-                    op0=nl.multiply,
-                    operand0=expert_affinity_sb[:, expert_k_idx],
+            if noswap_down:
+                noswap_down_accumulate(
+                    act=gate_up_output.slice(dim=0, start=0, end=dims.I)
+                    .select(dim=1, index=0)
+                    .slice(dim=1, start=expert_k_idx, end=expert_k_idx + 1),
+                    down_w=params.down_proj_weights_tensor,
+                    acc=down_acc,
+                    dims=dims,
+                    sbm=sbm,
                 )
-            if expert_k_idx == 0:
-                nisa.tensor_copy(dst=output_temp[0 : dims.H0, 0 : dims.H1_shard, local_token_idx], src=down_sb)
             else:
-                nisa.tensor_tensor(
-                    dst=output_temp[0 : dims.H0, 0 : dims.H1_shard, local_token_idx],
-                    data1=output_temp[0 : dims.H0, 0 : dims.H1_shard, local_token_idx],
-                    data2=down_sb,
-                    op=nl.add,
+
+                # Down projection
+                down_sb = down_output_list[expert_k_idx]
+                process_down_projection(
+                    hidden=gate_up_output.slice(dim=2, start=expert_k_idx, end=expert_k_idx + 1),
+                    output=down_sb,
+                    params=params,
+                    dims=dims,
+                    gate_tile_info=gate_tile_info,
+                    sbm=sbm,
                 )
+
+                if params.expert_params.expert_affinities_scaling_mode == ExpertAffinityScaleMode.POST_SCALE:
+                    # Apply affinity and accumulate to SB
+                    nisa.tensor_scalar(
+                        dst=down_sb,
+                        data=down_sb,
+                        op0=nl.multiply,
+                        operand0=expert_affinity_sb[:, expert_k_idx],
+                    )
+                if expert_k_idx == 0:
+                    nisa.tensor_copy(dst=output_temp[0 : dims.H0, 0 : dims.H1_shard, local_token_idx], src=down_sb)
+                else:
+                    nisa.tensor_tensor(
+                        dst=output_temp[0 : dims.H0, 0 : dims.H1_shard, local_token_idx],
+                        data1=output_temp[0 : dims.H0, 0 : dims.H1_shard, local_token_idx],
+                        data2=down_sb,
+                        op=nl.add,
+                    )
 
             sbm.increment_section()
         sbm.close_scope()
+        if noswap_down:
+            noswap_down_store(down_acc, output_temp[0 : dims.H0, 0 : dims.H1_shard, local_token_idx], dims, sbm)
 
     # Save output result
     sbm.set_name_prefix("")
