@@ -1417,7 +1417,7 @@ class NeuronModelRuntime:
             if pp_proxy is not None:
                 raise RuntimeError("a pipeline boundary reached a runtime that is not a pipeline stage")
             self._resolve_open_prefills(md)
-            rung = self._prefill_moe_rung(bucket, md.num_tokens)
+            rung = self._prefill_moe_rung(bucket, md.num_tokens, getattr(md, "cached_seq_len", 0))
             if rung is not None:
                 return self._run_laddered_prefill(md, token_ids, bucket, rung, fb)
             kwargs = self.build_model_inputs(md, token_ids=token_ids, bucket=bucket, **self._sampling_kwargs(fb))
@@ -1433,8 +1433,13 @@ class NeuronModelRuntime:
             raise
         return self._run_stage(kwargs, 1, "prefill", fingerprint)
 
-    def _prefill_moe_rung(self, bucket: int, real_tokens: int) -> Optional[int]:
-        """The prefill block ladder's block count for a chunk of ``real_tokens`` in ``bucket`` (None: the full graph)."""
+    def _prefill_moe_rung(self, bucket: int, real_tokens: int, cached: int = 0) -> Optional[int]:
+        """The prefill block ladder's block count for a chunk of ``real_tokens`` in ``bucket`` (None: the full graph). A
+        chunk after a cached prefix (a radix-cache hit or a next chunk) runs the full graph: a rerun of one under load
+        was not exact (forced-overflow GSM8K 0.93), so the ladder takes only fresh prefills, whose reruns tested
+        exact."""
+        if cached:
+            return None
         for max_real, blocks in self._prefill_moe_ladder().get(bucket, ()):
             if real_tokens <= max_real:
                 return blocks
