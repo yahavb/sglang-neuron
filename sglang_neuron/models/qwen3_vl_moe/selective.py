@@ -45,16 +45,21 @@ def _moe_block_tkg_selective(inp, gamma, router_weights, expert_gate_up_weights,
                              norm_topk_prob):
     from nkilib.core.moe_block.moe_block_tkg import moe_block_tkg
     from nkilib.core.utils.common_types import RouterActFnType
+    import contextlib
+
     import nki.language as nl
 
-    return moe_block_tkg(
-        inp=inp, gamma=gamma, router_weights=router_weights,
-        expert_gate_up_weights=expert_gate_up_weights, expert_down_weights=expert_down_weights,
-        eps=eps, top_k=top_k,
-        router_act_fn=RouterActFnType.SOFTMAX, router_pre_norm=True, norm_topk_prob=norm_topk_prob,
-        expert_affinities_scaling_mode=ExpertAffinityScaleMode.POST_SCALE, hidden_act_fn=ActFnType.SiLU,
-        router_mm_dtype=nl.bfloat16, is_all_expert=False,
-    )
+    from sglang_neuron.models.qwen3_vl_moe import kmm
+
+    with kmm.column_tiled_gate_up() if kmm.enabled() else contextlib.nullcontext():
+        return moe_block_tkg(
+            inp=inp, gamma=gamma, router_weights=router_weights,
+            expert_gate_up_weights=expert_gate_up_weights, expert_down_weights=expert_down_weights,
+            eps=eps, top_k=top_k,
+            router_act_fn=RouterActFnType.SOFTMAX, router_pre_norm=True, norm_topk_prob=norm_topk_prob,
+            expert_affinities_scaling_mode=ExpertAffinityScaleMode.POST_SCALE, hidden_act_fn=ActFnType.SiLU,
+            router_mm_dtype=nl.bfloat16, is_all_expert=False,
+        )
 
 
 def fused_moe_block(x: Tensor, *, gamma: Tensor, eps: float, router_weight_t: Tensor, gate_up: Tensor, down: Tensor,

@@ -1,0 +1,43 @@
+"""Opt-in: the selective-expert decode's gate/up projection on nkilib's column-tiling (non lhs/rhs-swap) path.
+
+In nkilib moe_tkg's selective mode each routed expert's gate and up run in lhs/rhs-swap mode: the weight tile
+[128 H, I] is the stationary operand, so every 128-row H tile is a weight load plus a matmul for one output column
+(T = 1). Measured on trn3 at TP8 (I = 96 a rank): 24.6k such matmuls a decode step, the TensorE ~95% busy. The
+column-tiling path keeps the T = 1 hidden stationary and streams the weights as the moving operand, packing up to
+four H tiles side by side in the PE array (column tiling), and transposes the result back to the layout the down
+projection reads. nkilib turns it on only for all-expert FP8 with 32 <= T <= 128; this switches it on for the
+selective bf16 decode while the fused block is traced, and leaves every other trace untouched."""
+
+import contextlib
+import os
+
+KMM_ENV = "QWEN3_VL_MOE_GATE_UP_COLTILE"
+
+
+def enabled() -> bool:
+    return os.environ.get(KMM_ENV, "0") == "1"
+
+
+@contextlib.contextmanager
+def column_tiled_gate_up():
+    """While tracing: MLPParameters built by moe_tkg get use_tkg_gate_up_proj_column_tiling=True, and the selective
+    impl's gate/up call drops share_memory_scope, which the column-tiling path does not take."""
+    from nkilib.core.moe.moe_tkg import moe_tkg as moe_tkg_mod
+    from nkilib.core.moe.moe_tkg import selective_expert_impl as sel_mod
+
+    real_params, real_gate_up = moe_tkg_mod.MLPParameters, sel_mod.process_gate_up_projection
+
+    class ColumnTiledParams(real_params):
+        def __init__(self, *args, **kwargs):
+            kwargs["use_tkg_gate_up_proj_column_tiling"] = True
+            super().__init__(*args, **kwargs)
+
+    def gate_up(*args, **kwargs):
+        kwargs["share_memory_scope"] = False
+        return real_gate_up(*args, **kwargs)
+
+    moe_tkg_mod.MLPParameters, sel_mod.process_gate_up_projection = ColumnTiledParams, gate_up
+    try:
+        yield
+    finally:
+        moe_tkg_mod.MLPParameters, sel_mod.process_gate_up_projection = real_params, real_gate_up
