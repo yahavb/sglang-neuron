@@ -8,7 +8,6 @@ row's K/V itself. The attention and the MLP each all-reduce their output over th
 LM head are sharded by vocabulary, and the device sampler reads each rank's shard of the logits."""
 
 import os
-import sys
 
 import torch
 import torch.nn.functional as F
@@ -268,7 +267,6 @@ class TransformerForCausalLM(nn.Module):
             t_layout = fused_norm and os.environ.get(T_LAYOUT_ENV, "0") == "1"
             if t_layout:
                 lnc = get_logical_nc_config()
-                print(f"KMM model trace: inter-layer layout lnc={lnc}", file=sys.stderr, flush=True)
                 hidden = to_inter_layer(hidden, lnc)
             for layer in self.layers:
                 if fused_norm:
