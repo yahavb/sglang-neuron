@@ -208,7 +208,7 @@ def batched_experts_t1(hidden, expert_idx, token_idx, gate_up_all, down_all, aff
     # engine's hardware DGE queue, so they run alongside the gate/up loads on the Sync queue instead of behind them
     dn_kw = {"engine": nisa.engine.scalar} if os.environ.get(DOWN_LOAD_SCALAR_ENV, "0") == "1" else {}
     spread = os.environ.get(LOAD_SPREAD_ENV, "0") == "1"
-    sw_kw = {"dge_mode": nisa.dge_mode.swdge, "engine": nisa.engine.gpsimd}
+    sw_kw = {"dge_mode": nisa.dge_mode.swdge}  # software DGE runs on GpSimd; engine= is hwdge-only
     on_sw = [k for k in range(K) if spread and k % 3 == 2]
     print(f"KMM batched trace: down_load_scalar={int(bool(dn_kw))} load_spread={int(spread)} gpsimd experts={on_sw}",
           file=sys.stderr, flush=True)
