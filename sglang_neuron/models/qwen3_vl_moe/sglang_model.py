@@ -37,8 +37,8 @@ def decoder_config(config):
     for name in ("dtype", "torch_dtype"):
         if getattr(text, name, None) is None and getattr(config, name, None) is not None:
             setattr(text, name, getattr(config, name))
-    if getattr(text, "tie_word_embeddings", None) is None:
-        text.tie_word_embeddings = bool(getattr(config, "tie_word_embeddings", False))
+    # the top level carries the checkpoint's value; text_config's is the class default (True), not the checkpoint's
+    text.tie_word_embeddings = bool(getattr(config, "tie_word_embeddings", False))
     return text
 
 
