@@ -11,6 +11,7 @@ Two things differ in the checkpoint:
 The RoPE is an interleaved M-RoPE; for text the three position ids are equal, so it is plain RoPE at rope_theta."""
 
 import copy
+import os
 
 import torch
 from torch import nn
@@ -46,11 +47,20 @@ def _checkpoint_key(key: str) -> str:
     return SRC + key[len("model."):] if key.startswith("model.") else key
 
 
+# opt-in: decode experts in moe_tkg's selective mode (models/qwen3_vl_moe/selective.py); needs --ep-size 1
+SELECTIVE_ENV = "QWEN3_VL_MOE_SELECTIVE_DECODE"
+
+
 class FusedExpertsMoE(SparseMoE):
-    """Qwen3-MoE's block, its expert weights read from the fused checkpoint tensors."""
+    """Qwen3-MoE's block, its expert weights read from the fused checkpoint tensors; with QWEN3_VL_MOE_SELECTIVE_DECODE=1
+    the decode reads only each token's top-k experts."""
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
+        self.selective = os.environ.get(SELECTIVE_ENV, "0") == "1" and not self.prefill
+        if self.selective and STATE.ep_degree != 1:
+            raise ValueError(f"{SELECTIVE_ENV}=1 reads experts by their global index, so every expert must be local: "
+                             f"launch with --ep-size 1 (got {STATE.ep_degree})")
         local, _, _, rows = self.gate_up_weight.shape
         expert_tp = self.attn_tp_group.world_size // STATE.ep_degree
         if self.ep_group is None:
@@ -72,6 +82,19 @@ class FusedExpertsMoE(SparseMoE):
 
         set_weight_loader(self.gate_up_weight, SafetensorsWeightLoader(transform=gate_up))
         set_weight_loader(self.down_weight, SafetensorsWeightLoader(transform=down))
+
+    def forward(self, x, real=None):
+        if not self.selective:
+            return super().forward(x, real=real)
+        from sglang_neuron.models.qwen3_vl_moe import selective
+        from sglang_neuron.models.qwen3_moe import moe as qmoe
+
+        real_kernel = qmoe.moe_experts
+        qmoe.moe_experts = selective.selective_moe_experts
+        try:
+            return super().forward(x, real=real)
+        finally:
+            qmoe.moe_experts = real_kernel
 
     def weight_mappings(self, src: str, dst: str) -> dict:
         return {
