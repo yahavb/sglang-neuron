@@ -95,9 +95,9 @@ class FusedExpertsMoE(SparseMoE):
     def router_logits(self, x):
         return x @ self.router_weight if self.router_t else super().router_logits(x)
 
-    def forward(self, x, real=None):
+    def forward(self, x, real=None, static_blocks=None):
         if not self.selective:
-            return super().forward(x, real=real)
+            return super().forward(x, real=real, static_blocks=static_blocks)
         from sglang_neuron.models.qwen3_vl_moe import selective
         from sglang_neuron.models.qwen3_moe import moe as qmoe
 

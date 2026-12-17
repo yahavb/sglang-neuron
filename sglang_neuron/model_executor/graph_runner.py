@@ -41,6 +41,21 @@ from sglang_neuron.model_executor.runtime_init import SCRATCHPAD_PAGE_MB, neuron
 
 logger = logging.getLogger(__name__)
 DECODE_CONTEXTS_ENV = "SGLANG_NEURON_DECODE_CONTEXTS"
+PREFILL_MOE_BLOCKS_ENV = "SGLANG_NEURON_PREFILL_MOE_BLOCKS"
+
+
+def prefill_moe_ladder(environ=None) -> Dict[int, List[tuple]]:
+    """Opt-in SGLANG_NEURON_PREFILL_MOE_BLOCKS: a comma list of bucket:max_real:blocks. A prefill chunk of at most max_real
+    real tokens in that token bucket runs its moe_cte over only ``blocks`` blocks, a graph of its own (the full block
+    count is the routing's worst case, mostly blocks no token fills). The runtime checks the most blocks any layer
+    filled (the graph's moe_filled) and reruns a chunk that filled more on the bucket's full graph. {bucket: [(max_real,
+    blocks), ...]}, rungs by max_real."""
+    raw = (os.environ if environ is None else environ).get(PREFILL_MOE_BLOCKS_ENV, "").strip()
+    ladder: Dict[int, List[tuple]] = {}
+    for item in filter(None, (t.strip() for t in raw.split(","))):
+        bucket, max_real, blocks = (int(v) for v in item.split(":"))
+        ladder.setdefault(bucket, []).append((max_real, blocks))
+    return {b: sorted(r) for b, r in ladder.items()}
 
 
 def pp_batch_fingerprint(md, token_ids, rids=None) -> int:
@@ -693,6 +708,10 @@ class NeuronModelRuntime:
         shapes = []
         if self.graphs == "prefill":
             shapes += [("prefill", tb, None) for tb in self.buckets.prefill_token_buckets]
+            # the prefill block ladder's graphs: (kind, bucket, blocks)
+            ladder = self._prefill_moe_ladder()
+            shapes += [("prefill_moe", tb, blocks) for tb in self.buckets.prefill_token_buckets
+                       for _, blocks in ladder.get(tb, ())]
         else:
             shapes += [("decode", bs, c) for bs in self.buckets.num_seqs_buckets for c in self.buckets.decode_contexts]
         return shapes
@@ -764,9 +783,25 @@ class NeuronModelRuntime:
         self._warmed = True
         logger.info("[neuron] warmup done in %.1fs (%d shapes)", time.time() - t0, len(shapes))
 
+    def _prefill_moe_ladder(self) -> Dict[int, List[tuple]]:
+        if not hasattr(self, "_moe_ladder"):
+            self._moe_ladder = prefill_moe_ladder() if self.graphs == "prefill" else {}
+            self._moe_static_blocks = None
+            self._moe_stats = dict(laddered=0, reruns=0, rerun_s=0.0, check_s=0.0, filled_max=0)
+            if self._moe_ladder:
+                logger.info("[neuron] prefill moe_cte block ladder %s (%s)", self._moe_ladder, PREFILL_MOE_BLOCKS_ENV)
+        return self._moe_ladder
+
     def _synthetic_inputs(self, kind: str, bucket: int, context: Optional[int] = None) -> dict:
         """Warm-up and idle-rank dummy inputs. KV writes land only in SGLang's reserved page 0 (slot 0) and reads only
         touch block 0, so a dummy never disturbs live requests."""
+        if kind == "prefill_moe":
+            # a prefill block ladder graph: ``context`` carries its block count
+            self._moe_static_blocks = context
+            try:
+                return self._synthetic_inputs("prefill", bucket)
+            finally:
+                self._moe_static_blocks = None
         if kind == "prefill":
             T = bucket
             # the table of the warmed context bucket (the server's longest context by default): a wider one would hold
@@ -1104,6 +1139,9 @@ class NeuronModelRuntime:
             "max_blocks_per_seq": block_table.shape[1],
             "decode_token_threshold": 1, "cached_seq_len": cached_t, "kv_segment_size": kv_segment,
         }
+        if md.is_prefill and getattr(self, "_moe_static_blocks", None) is not None:
+            # the prefill block ladder's rung (a trace-time int: its own graph)
+            full_md["moe_static_blocks"] = self._moe_static_blocks
         if bounds is not None:
             full_md.update(dcp_kv_end=dcp_d[("full", "end")], dcp_active_owner=dcp_d[("full", "owner")])
         window_md: Dict[object, dict] = {}
@@ -1373,6 +1411,9 @@ class NeuronModelRuntime:
         if not getattr(self, "pp_active", False):
             if pp_proxy is not None:
                 raise RuntimeError("a pipeline boundary reached a runtime that is not a pipeline stage")
+            rung = self._prefill_moe_rung(bucket, md.num_tokens)
+            if rung is not None:
+                return self._run_laddered_prefill(md, token_ids, bucket, rung, fb)
             kwargs = self.build_model_inputs(md, token_ids=token_ids, bucket=bucket, **self._sampling_kwargs(fb))
             return self._run(kwargs, n_real=1, phase="prefill")
         fingerprint = pp_batch_fingerprint(md, token_ids, getattr(fb, "rids", None))
@@ -1385,6 +1426,50 @@ class NeuronModelRuntime:
             self._poison_seam_after_receive(f"input build failed after a seam receive: {error!r}")
             raise
         return self._run_stage(kwargs, 1, "prefill", fingerprint)
+
+    def _prefill_moe_rung(self, bucket: int, real_tokens: int) -> Optional[int]:
+        """The prefill block ladder's block count for a chunk of ``real_tokens`` in ``bucket`` (None: the full graph)."""
+        for max_real, blocks in self._prefill_moe_ladder().get(bucket, ()):
+            if real_tokens <= max_real:
+                return blocks
+        return None
+
+    def _run_laddered_prefill(self, md, token_ids, bucket: int, blocks: int, fb) -> LogitsProcessorOutput:
+        """A prefill on its ladder rung's graph, then the check of the most blocks a layer filled: a chunk that filled
+        more than the rung's blocks ran some of its tokens' experts on no block, so it reruns on the bucket's full graph,
+        which writes the same KV slots and returns the step's result in place of the first run's. Every rank routes the
+        same tokens the same way, so the ranks agree on the rerun (the program-switch fence refuses ranks that do
+        not)."""
+        stats = self._moe_stats
+        self._moe_static_blocks = blocks
+        try:
+            kwargs = self.build_model_inputs(md, token_ids=token_ids, bucket=bucket, **self._sampling_kwargs(fb))
+        finally:
+            self._moe_static_blocks = None
+        res = self._run(kwargs, n_real=1, phase="prefill")
+        t0 = time.perf_counter()
+        filled = int(self.model_graph.moe_filled.cpu()[0])
+        t1 = time.perf_counter()
+        stats["laddered"] += 1
+        stats["check_s"] += t1 - t0
+        stats["filled_max"] = max(stats["filled_max"], filled)
+        if filled > blocks:
+            kwargs = self.build_model_inputs(md, token_ids=token_ids, bucket=bucket, **self._sampling_kwargs(fb))
+            res = self._run(kwargs, n_real=1, phase="prefill")
+            from sglang_neuron.backend import device_io
+
+            device_io.wait_launches()  # the rerun's cost on the device too, for the log (reruns are rare)
+            stats["reruns"] += 1
+            stats["rerun_s"] += time.perf_counter() - t1
+            logger.info("[neuron] prefill block ladder rerun: %d real tokens in bucket %d filled %d blocks > %d "
+                        "(%d reruns of %d)", md.num_tokens, bucket, filled, blocks, stats["reruns"], stats["laddered"])
+        n = stats["laddered"]
+        if n <= 8 or n % 50 == 0:
+            logger.info("[neuron] prefill block ladder: %d laddered prefills, %d reruns (%.1f ms), flag check %.2f ms "
+                        "mean, this chunk %d real tokens bucket %d blocks %d filled %d (most %d)", n, stats["reruns"],
+                        stats["rerun_s"] * 1e3, stats["check_s"] * 1e3 / n, md.num_tokens, bucket, blocks, filled,
+                        stats["filled_max"])
+        return res
 
     # pipeline stage
     def _poison_seam_after_receive(self, cause: str) -> None:

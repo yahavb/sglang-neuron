@@ -62,7 +62,7 @@ def _moe_cte_bf16(hidden_states, expert_affinities_masked, gate_up_proj_weight, 
 
 
 def moe_experts_blockwise(hidden: Tensor, *, gate_up: Tensor, down: Tensor, affinities: Tensor, top_k: int,
-                          padding_mask: Optional[Tensor] = None) -> Tensor:
+                          padding_mask: Optional[Tensor] = None, static_blocks: Optional[int] = None):
     """This rank's experts on hidden [T, H]: sum over the local experts of affinity * down(silu(gate) * up), [T, H].
 
     gate_up is [E_local, H, 2, I] (gate at 0, up at 1), down [E_local, I, H]; affinities [T, E_local] fp32 hold each
@@ -70,21 +70,33 @@ def moe_experts_blockwise(hidden: Tensor, *, gate_up: Tensor, down: Tensor, affi
     the blocks the routing can fill. padding_mask [T] bool marks the real tokens, and the mapping leaves the other
     rows out. A prefill passes it: the hidden state of a chunk's padding row changes from run to run, so its routing
     would change the block fill, the split of the blocks over the two cores and the order of the kernel's
-    accumulating writes, and so the bf16 sums of the real tokens. Without it, every row is routed."""
+    accumulating writes, and so the bf16 sums of the real tokens. Without it, every row is routed.
+
+    ``static_blocks`` (opt-in, the prefill block ladder: SGLANG_NEURON_PREFILL_MOE_BLOCKS) runs the kernel over only the
+    first that many blocks. The mapping puts the filled blocks first, so the result is exact whenever the routing
+    filled at most that many; the call then returns (out, filled), filled [1] int32 the blocks the routing filled, so
+    that the runtime reruns the step on the full block count when it exceeds ``static_blocks``."""
     tokens = hidden.shape[0]
-    token_position_to_id, block_to_expert, _ = build_blockwise_mapping(
+    token_position_to_id, block_to_expert, conditions = build_blockwise_mapping(
         affinities, num_local_experts=gate_up.shape[0], num_experts_per_token=top_k, block_size=BLOCK_SIZE,
         moe_group=None, tp_degree=1,
         padding_mask=(torch.ones(tokens, dtype=torch.bool, device=hidden.device) if padding_mask is None
                       else padding_mask))
+    filled = None
+    if static_blocks is not None:
+        filled = conditions.sum().reshape(1).to(torch.int32)
+        if static_blocks < block_to_expert.shape[0]:
+            token_position_to_id = token_position_to_id[: static_blocks * BLOCK_SIZE]
+            block_to_expert = block_to_expert[:static_blocks]
     if not can_run_kernel(hidden):
-        return _torch_moe_experts_blockwise(hidden, gate_up, down, affinities, token_position_to_id, block_to_expert)
+        out = _torch_moe_experts_blockwise(hidden, gate_up, down, affinities, token_position_to_id, block_to_expert)
+        return out if filled is None else (out, filled)
     _check_validated(tokens, gate_up.shape[-1])
     out = wrap_nki(_moe_cte_bf16)[get_logical_nc_config()](
         hidden, affinities.to(hidden.dtype).reshape(-1, 1), gate_up, down, token_position_to_id,
         block_to_expert.reshape(-1, 1))
     # [T, 2, H]: the two cores' partial sums, which the kernel reduces into the first
-    return out[:, 0]
+    return out[:, 0] if filled is None else (out[:, 0], filled)
 
 
 def _check_validated(tokens: int, intermediate: int) -> None:

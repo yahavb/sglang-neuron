@@ -58,9 +58,10 @@ class SparseMoE(nn.Module):
     def router_logits(self, x):
         return x @ self.router_weight.t()
 
-    def forward(self, x, real=None):
+    def forward(self, x, real=None, static_blocks=None):
         """The block's output for x [T, H]. ``real`` [T] bool marks a prefill chunk's real tokens: moe_cte maps
-        only those (ops/moe/moe_cte_bf16.moe_experts_blockwise). The decode ignores it."""
+        only those (ops/moe/moe_cte_bf16.moe_experts_blockwise). The decode ignores it. A prefill given
+        ``static_blocks`` (the prefill block ladder) runs moe_cte over that many blocks and returns (out, filled)."""
         probs = F.softmax(self.router_logits(x).float(), dim=-1)
         weights, experts = torch.topk(probs, self.top_k, dim=-1)
         if self.norm_topk_prob:
@@ -73,7 +74,10 @@ class SparseMoE(nn.Module):
                      + self._ep_rank_id().reshape(1) * self.num_local_experts)
             out = moe_experts_blockwise(x, gate_up=self.gate_up_weight, down=self.down_weight,
                                         affinities=affinities.index_select(1, local), top_k=self.top_k,
-                                        padding_mask=real)
+                                        padding_mask=real, static_blocks=static_blocks)
+            if static_blocks is not None:
+                out, filled = out
+                return neuron_collectives.all_reduce(self.attn_tp_group, out), filled
         else:
             out = moe_experts(x, gate_up=self.gate_up_weight, down=self.down_weight, affinities=affinities,
                               index=experts.to(torch.int32), rank_id=self._ep_rank_id())

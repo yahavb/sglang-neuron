@@ -37,6 +37,10 @@ class Qwen3MoeGraph(TransformerForCausalLM):
     def __init__(self, config: TransformerConfig, moe: MoEConfig, phase: str):
         self.moe = moe
         super().__init__(config, phase)
+        if phase == "prefill":
+            # the prefill block ladder (SGLANG_NEURON_PREFILL_MOE_BLOCKS): the most blocks any layer's routing filled in
+            # the last laddered step, which the runtime reads to rerun a step whose fill exceeded its graph's blocks
+            self.register_buffer("moe_filled", torch.zeros(1, dtype=torch.int32), persistent=False)
 
     def build_mlp(self, config: TransformerConfig, layer_idx: int) -> nn.Module:
         return SparseMoE(hidden_size=config.hidden_size, num_experts=self.moe.num_experts, top_k=self.moe.top_k,
@@ -53,6 +57,9 @@ class Qwen3MoeGraph(TransformerForCausalLM):
         if self.phase != "prefill":
             return super().forward(input_ids, positions, attn_metadata, sampling_positions, rank)
         real = torch.arange(positions.shape[0], device=positions.device) <= torch.argmax(positions)
+        # the prefill block ladder: the step's static moe_cte block count (a trace-time int, one graph per rung)
+        static_blocks = next(iter(attn_metadata.values())).get("moe_static_blocks") if attn_metadata else None
+        filled = []
         hidden = self.embed_tokens(input_ids, scatter_tokens=False, rank=rank)
         cos, sin = self.rotary_emb(positions)
         for layer in self.layers:
@@ -62,10 +69,16 @@ class Qwen3MoeGraph(TransformerForCausalLM):
             if layer.post_self_attn_layernorm is not None:
                 h = layer.post_self_attn_layernorm(h)
             hidden = hidden + h
-            h = layer.mlp(layer.post_attention_layernorm(hidden), real=real)
+            if static_blocks is None:
+                h = layer.mlp(layer.post_attention_layernorm(hidden), real=real)
+            else:
+                h, f = layer.mlp(layer.post_attention_layernorm(hidden), real=real, static_blocks=static_blocks)
+                filled.append(f)
             if layer.post_mlp_layernorm is not None:
                 h = layer.post_mlp_layernorm(h)
             hidden = hidden + h
+        if filled:
+            self.moe_filled.copy_(torch.stack(filled).amax(dim=0))
         hidden = self.norm(hidden.index_select(0, sampling_positions))
         return self.lm_head(hidden)
 
