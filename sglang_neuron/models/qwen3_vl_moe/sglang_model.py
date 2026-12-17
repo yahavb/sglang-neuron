@@ -49,6 +49,8 @@ def _checkpoint_key(key: str) -> str:
 
 # opt-in: decode experts in moe_tkg's selective mode (models/qwen3_vl_moe/selective.py); needs --ep-size 1
 SELECTIVE_ENV = "QWEN3_VL_MOE_SELECTIVE_DECODE"
+# opt-in on top of it: the decode's post-attention RMSNorm, router and routed experts in one moe_block_tkg call
+FUSED_ENV = "QWEN3_VL_MOE_FUSED_DECODE"
 
 
 class FusedExpertsMoE(SparseMoE):
@@ -104,7 +106,45 @@ class FusedExpertsMoE(SparseMoE):
         }
 
 
+class _NormedInput(nn.Module):
+    """Stands in for a decode layer's post-attention RMSNorm when the fused MoE kernel applies it: passes x on and
+    keeps the norm's weight, so the checkpoint mapping and the kernel's gamma both find it."""
+
+    def __init__(self, norm: nn.Module):
+        super().__init__()
+        self.weight = norm.weight
+        self.eps = getattr(norm, "eps", None) or getattr(norm, "variance_epsilon", 1e-6)
+
+    def forward(self, x):
+        return x
+
+
+class FusedBlockMoE(FusedExpertsMoE):
+    """Decode only: the layer's post-attention norm, router and routed experts in one kernel."""
+
+    norm: _NormedInput = None
+
+    def forward(self, x, real=None):
+        from sglang_neuron.models.qwen3_vl_moe import selective
+        from sglang_neuron.parallel import collectives as neuron_collectives
+
+        out = selective.fused_moe_block(x, gamma=self.norm.weight, eps=self.norm.eps, router_weight=self.router_weight,
+                                        gate_up=self.gate_up_weight, down=self.down_weight, top_k=self.top_k,
+                                        norm_topk_prob=self.norm_topk_prob)
+        return neuron_collectives.all_reduce(self.attn_tp_group, out)
+
+
 class Qwen3VLMoeTextGraph(Qwen3MoeGraph):
+    def __init__(self, config, moe, phase):
+        super().__init__(config, moe, phase)
+        if phase != "prefill" and os.environ.get(FUSED_ENV, "0") == "1":
+            if os.environ.get(SELECTIVE_ENV, "0") != "1":
+                raise ValueError(f"{FUSED_ENV}=1 runs the selective kernel: set {SELECTIVE_ENV}=1 and --ep-size 1")
+            for layer in self.layers:
+                layer.mlp.__class__ = FusedBlockMoE
+                layer.post_attention_layernorm = _NormedInput(layer.post_attention_layernorm)
+                object.__setattr__(layer.mlp, "norm", layer.post_attention_layernorm)
+
     def build_mlp(self, config: TransformerConfig, layer_idx: int) -> nn.Module:
         return FusedExpertsMoE(hidden_size=config.hidden_size, num_experts=self.moe.num_experts, top_k=self.moe.top_k,
                                intermediate_size=self.moe.intermediate_size, norm_topk_prob=self.moe.norm_topk_prob,
