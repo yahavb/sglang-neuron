@@ -1,7 +1,7 @@
 """Opt-in QWEN3_VL_MOE_QK_GAMMA_PREFETCH=1: in attention_block_tkg's in-place QK RMSNorm the [d_head] gamma is DMA'd
 from HBM (on the GpSimd software queue) only after the sum-of-squares matmul, so the gamma multiply waits on it
 (TP16 profile: the tensor_scalar at attention_block_tkg.py:2068 sits ~1.5 us behind the matmul at :2047). Here the
-helper is swapped, while the kernel traces, for one that issues the gamma load first, on a hardware DMA queue, so it
+helper is swapped, while the kernel traces, for one that issues the gamma load first, so it
 overlaps the x^2 / matmul / rsqrt. The math and dtypes are the same as nkilib's. Only the d_head <= 128 case is
 swapped; anything else calls nkilib's helper. The helper is found by its docstring, so a rename fails loudly."""
 
@@ -46,9 +46,9 @@ def prefetch():
         p_dim, BnS = x.shape
         if p_dim != pmax:
             return orig(x, eps, n_d_tiles=n_d_tiles, w=w, sbm=sbm)
-        # gamma first, on a hardware queue
+        # gamma first (a hardware queue is rejected for this load: NCC_IBIR098)
         w_sb = sbm.alloc_stack((pmax, 1), dtype=nl.float32, buffer=nl.sbuf)
-        nisa.dma_copy(w_sb, w.reshape((pmax, 1)), dge_mode=nisa.dge_mode.hwdge)
+        nisa.dma_copy(w_sb, w.reshape((pmax, 1)))
         ones_sb = sbm.alloc_stack((pmax, pmax), dtype=nl.float32, buffer=nl.sbuf)
         nisa.memset(ones_sb, 1.0)
         eps_sb = sbm.alloc_stack((pmax, 1), dtype=nl.float32, buffer=nl.sbuf)
@@ -74,5 +74,5 @@ def prefetch():
         yield
     finally:
         setattr(mod, name, orig)
-        print(f"KMM qk gamma prefetch traced: {name} gamma loaded first on hwdge {len(used)}x {sorted(set(used))}",
+        print(f"KMM qk gamma prefetch traced: {name} gamma loaded first {len(used)}x {sorted(set(used))}",
               file=sys.stderr, flush=True)
