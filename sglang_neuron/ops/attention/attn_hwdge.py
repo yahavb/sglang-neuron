@@ -56,5 +56,46 @@ def hwdge_weight_loads():
               file=sys.stderr, flush=True)
 
 
+def icol_enabled() -> bool:
+    """QWEN3_VL_MOE_ATTN_QKV_ICOL=1 (from the video track, qwen3-vl e074e27): the QKV projection on nkilib's
+    I-column-tiled path, enabled upstream only for H == 3072. The default H-tiled path packs H chunks side by side in
+    the PE array and then adds the partial sums with single-partition vector adds from PSUM (qkv_tkg.py:1540, ~2.7 us a
+    layer on the critical path at TP16); the I-tiled path packs output column tiles instead, with no reduction."""
+    return os.environ.get("QWEN3_VL_MOE_ATTN_QKV_ICOL", "0") == "1"
+
+
+@contextlib.contextmanager
+def qkv_i_column_tiling():
+    import importlib
+
+    qkv_mod = importlib.import_module("nkilib.core.qkv.qkv_tkg")
+    orig = qkv_mod._validate_and_create_config
+    seen = []
+
+    def patched(*args, **kwargs):
+        cfg = orig(*args, **kwargs)
+        if not cfg.use_I_column_tiling:
+            f = cfg.array_tiling_factor
+            cfg.use_I_column_tiling = True
+            # the same i_tile rule as upstream's I-tiled branch
+            cfg.i_tile_size = cfg.I // f if cfg.I <= qkv_mod.F_MAX * f else qkv_mod.F_MAX
+            cfg.i_block_size = qkv_mod.NUM_PSUM_BANKS * cfg.i_tile_size
+        seen.append((cfg.H, cfg.I, cfg.array_tiling_factor, cfg.i_tile_size))
+        return cfg
+
+    qkv_mod._validate_and_create_config = patched
+    try:
+        yield
+    finally:
+        qkv_mod._validate_and_create_config = orig
+        print(f"KMM attention qkv icol traced: {len(seen)} config(s) (H, I, array factor, i_tile) {sorted(set(seen))}",
+              file=sys.stderr, flush=True)
+
+
 def maybe():
-    return hwdge_weight_loads() if enabled() else contextlib.nullcontext()
+    stack = contextlib.ExitStack()
+    if icol_enabled():
+        stack.enter_context(qkv_i_column_tiling())
+    if enabled():
+        stack.enter_context(hwdge_weight_loads())
+    return stack
