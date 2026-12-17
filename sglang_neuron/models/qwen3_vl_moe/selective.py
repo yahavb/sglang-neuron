@@ -6,6 +6,8 @@ unselected ones, so at batch 1 a step streams all E experts (128 for Qwen3-VL-30
 Selective mode indexes the experts by expert_index, so every expert must be local: no EP, each expert's intermediate
 dimension split over the attention TP ranks instead."""
 
+import os
+
 import nki
 import torch
 from nkilib.core.moe.moe_tkg.moe_tkg import moe_tkg
@@ -57,6 +59,9 @@ def _moe_block_tkg_selective(inp, gamma, router_weights, expert_gate_up_weights,
         patch = kmm.column_tiled_gate_up()
     else:
         patch = contextlib.nullcontext()
+    import sys
+
+    print(f"KMM moe block trace: gamma dtype={gamma.dtype}", file=sys.stderr, flush=True)
     with patch:
         return moe_block_tkg(
             inp=inp, gamma=gamma, router_weights=router_weights,
@@ -66,6 +71,17 @@ def _moe_block_tkg_selective(inp, gamma, router_weights, expert_gate_up_weights,
             expert_affinities_scaling_mode=ExpertAffinityScaleMode.POST_SCALE, hidden_act_fn=ActFnType.SiLU,
             router_mm_dtype=nl.bfloat16, is_all_expert=False,
         )
+
+
+# QWEN3_VL_MOE_GAMMA_BF16=1: hand moe_block_tkg the norm weight as stored (bf16), no per-layer fp32 cast. The cast is
+# a DMA on the GpSimd queue that also triggers the attention all-reduce, between the attention kernel and the trigger.
+GAMMA_BF16_ENV = "QWEN3_VL_MOE_GAMMA_BF16"
+
+
+def _gamma(gamma: Tensor) -> Tensor:
+    if os.environ.get(GAMMA_BF16_ENV, "0") == "1":
+        return gamma.reshape(1, -1)
+    return gamma.reshape(1, -1).to(torch.float32)
 
 
 def fused_moe_block(x: Tensor, *, gamma: Tensor, eps: float, router_weight_t: Tensor, gate_up: Tensor, down: Tensor,
@@ -83,7 +99,7 @@ def fused_moe_block(x: Tensor, *, gamma: Tensor, eps: float, router_weight_t: Te
         rank = torch.zeros((1, 1), dtype=torch.int32, device=x.device)
         return moe_experts(normed, gate_up=gate_up, down=down, affinities=aff, index=idx.to(torch.int32), rank_id=rank)
     out = wrap_nki(_moe_block_tkg_selective)[get_logical_nc_config()](
-        inp=x.unsqueeze(0), gamma=gamma.reshape(1, -1).to(torch.float32), router_weights=router_weight_t,
+        inp=x.unsqueeze(0), gamma=_gamma(gamma), router_weights=router_weight_t,
         expert_gate_up_weights=gate_up, expert_down_weights=down, eps=eps, top_k=top_k, norm_topk_prob=norm_topk_prob)
     if isinstance(out, (tuple, list)):
         out = out[0]
