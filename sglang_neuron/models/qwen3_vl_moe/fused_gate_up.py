@@ -16,7 +16,28 @@ from nkilib.core.utils.kernel_assert import kernel_assert
 from nkilib.core.utils.kernel_helpers import get_nl_act_fn_from_type
 
 
-def fused_gate_up_swap(hidden, output, gate_up_w, params, dims, sbm, affinity=None):
+def fused_gate_up_load(gate_up_w, dims, sbm, name="fgu_w"):
+    """One hwdge load of this shard's H rows of one expert's [H, 2, I] gate/up into SBUF [H0, H1_shard, 2, I]."""
+    H0, I, H1s = dims.H0, dims.I, dims.H1_shard
+    h_offset = dims.H1_offset * H0
+    w_view = gate_up_w.slice(dim=0, start=h_offset, end=h_offset + dims.H_per_shard).reshape_dim(
+        dim=0, shape=(H0, H1s)
+    )
+    w_sb = sbm.alloc_stack((H0, H1s, 2, I), dtype=gate_up_w.dtype, name=name, buffer=nl.sbuf)
+    nisa.dma_copy(dst=w_sb, src=w_view, dge_mode=nisa.dge_mode.hwdge)
+    return w_sb
+
+
+def noswap_down_load(down_w, I, dims, sbm, name="fdn_w"):
+    """One hwdge load of this shard's H columns of one expert's down rows [I, H] into SBUF [I, H_per_shard]."""
+    Hs = dims.H_per_shard
+    off = dims.H1_offset * dims.H0
+    w_sb = sbm.alloc_stack((I, Hs), dtype=down_w.dtype, name=name, buffer=nl.sbuf)
+    nisa.dma_copy(dst=w_sb, src=down_w.slice(dim=1, start=off, end=off + Hs), dge_mode=nisa.dge_mode.hwdge)
+    return w_sb
+
+
+def fused_gate_up_swap(hidden, output, gate_up_w, params, dims, sbm, affinity=None, w_sb=None):
     """hidden [H0, T, H1_shard] (pre-sharded); output [I0, nI, T]; gate_up_w [H, 2, I] in HBM for one expert.
     affinity: optional [>=I, 1] SBUF view of this expert's routing weight, multiplied into the output (fp32, before the
     cast) so the down projection can sum experts in PSUM."""
@@ -30,13 +51,9 @@ def fused_gate_up_swap(hidden, output, gate_up_w, params, dims, sbm, affinity=No
     prefix = sbm.get_name_prefix()
     auto = sbm.is_auto_alloc()
 
-    # One weight load: this shard's H rows of [H, 2, I] → SBUF [H0, H1_shard, 2, I] (h = h0 * H1_shard + h1).
-    h_offset = dims.H1_offset * H0
-    w_view = gate_up_w.slice(dim=0, start=h_offset, end=h_offset + dims.H_per_shard).reshape_dim(
-        dim=0, shape=(H0, H1s)
-    )
-    w_sb = sbm.alloc_stack((H0, H1s, 2, I), dtype=gate_up_w.dtype, name="fgu_w", buffer=nl.sbuf)
-    nisa.dma_copy(dst=w_sb, src=w_view, dge_mode=nisa.dge_mode.hwdge)
+    # One weight load (or the caller's prefetched tile): this shard's H rows of [H, 2, I] → [H0, H1_shard, 2, I]
+    if w_sb is None:
+        w_sb = fused_gate_up_load(gate_up_w, dims, sbm)
     w_flat = w_sb.flatten_dims(2, 3)  # [H0, H1_shard, 2I]
 
     gu_sb = sbm.alloc_stack((2 * I, T), dtype=nl.float32, name="fgu_sb", buffer=nl.sbuf, align=4)
@@ -112,7 +129,7 @@ def down_psum_banks(dims, sbm, name):
     return banks
 
 
-def noswap_down_accumulate(act, down_w, acc, dims, sbm):
+def noswap_down_accumulate(act, down_w, acc, dims, sbm, w_sb=None):
     """Down projection of one expert with the activation as the stationary operand.
 
     act [I, 1] (SBUF, affinity already applied) is stationary; this shard's down weight rows [I, H_per_shard] are
@@ -121,9 +138,8 @@ def noswap_down_accumulate(act, down_w, acc, dims, sbm):
     The weight rows are contiguous along H: one hardware-DGE load (the expert index is only known at run time)."""
     I = act.shape[0]
     Hs, n = dims.H_per_shard, dims._psum_fmax
-    off = dims.H1_offset * dims.H0
-    w_sb = sbm.alloc_stack((I, Hs), dtype=down_w.dtype, name="fdn_w", buffer=nl.sbuf)
-    nisa.dma_copy(dst=w_sb, src=down_w.slice(dim=1, start=off, end=off + Hs), dge_mode=nisa.dge_mode.hwdge)
+    if w_sb is None:
+        w_sb = noswap_down_load(down_w, I, dims, sbm)
     for c in range(len(acc)):
         size = min(n, Hs - c * n)
         nisa.nc_matmul(acc[c][0:1, 0:size], act, w_sb.slice(dim=1, start=c * n, end=c * n + size))

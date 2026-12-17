@@ -46,6 +46,8 @@ from nkilib.core.moe.moe_tkg.projection_utils import input_norm_load, transpose_
 import os
 
 from sglang_neuron.models.qwen3_vl_moe.fused_gate_up import (
+    fused_gate_up_load,
+    noswap_down_load,
     down_psum_banks,
     fused_gate_up_swap,
     noswap_down_accumulate,
@@ -56,6 +58,8 @@ from sglang_neuron.models.qwen3_vl_moe.fused_gate_up import (
 DOWN_NOSWAP_ENV = "QWEN3_VL_MOE_DOWN_NOSWAP"
 # QWEN3_VL_MOE_FUSED_GATE_UP=1: gate and up as one swap-mode projection (2I <= 128 only)
 FUSED_GATE_UP_ENV = "QWEN3_VL_MOE_FUSED_GATE_UP"
+# QWEN3_VL_MOE_PREFETCH_EXPERTS=1 (with both above): all K experts' weight loads issued before the expert loop
+PREFETCH_ENV = "QWEN3_VL_MOE_PREFETCH_EXPERTS"
 
 
 def _selective_expert_moe_tkg(
@@ -268,6 +272,20 @@ def _selective_expert_moe_tkg(
             )
             down_acc = down_psum_banks(dims, sbm, f"T{global_token_idx}_fdn_acc")
 
+        prefetch = os.environ.get(PREFETCH_ENV, "0") == "1" and noswap_down and fused_gate_up
+        pre_gu, pre_dn = [None] * dims.K, [None] * dims.K
+        if prefetch:
+            # every routed expert's gate/up and down slices in flight at once: the expert loop then waits on bytes,
+            # not on one DMA's latency per expert
+            for k in range(dims.K):
+                off_k = expert_idx.ap(pattern=[[dims.K, 1], [1, 1]], offset=global_token_idx * dims.K + k)
+                pre_gu[k] = fused_gate_up_load(
+                    initial_gate_proj_weights.select(dim=0, index=off_k), dims, sbm, name=f"pre_gu_{k}"
+                )
+                pre_dn[k] = noswap_down_load(
+                    initial_down_proj_weights.select(dim=0, index=off_k), dims.I, dims, sbm, name=f"pre_dn_{k}"
+                )
+
         sbm.open_scope(interleave_degree=memory_safe_degree)
         for expert_k_idx in range(dims.K):
             sbm.set_name_prefix(f"T{global_token_idx}_K{expert_k_idx}_")
@@ -359,6 +377,7 @@ def _selective_expert_moe_tkg(
                     dims=dims,
                     sbm=sbm,
                     affinity=expert_affinity_view if noswap_down else None,
+                    w_sb=pre_gu[expert_k_idx],
                 )
             else:
                 gate_tile_info = process_gate_up_projection(
@@ -390,6 +409,7 @@ def _selective_expert_moe_tkg(
                     acc=down_acc,
                     dims=dims,
                     sbm=sbm,
+                    w_sb=pre_dn[expert_k_idx],
                 )
             else:
 
