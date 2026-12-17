@@ -8,6 +8,7 @@ row's K/V itself. The attention and the MLP each all-reduce their output over th
 LM head are sharded by vocabulary, and the device sampler reads each rank's shard of the logits."""
 
 import os
+import sys
 
 import torch
 import torch.nn.functional as F
@@ -20,16 +21,21 @@ from sglang_neuron.layers.embedding import VocabDimShardedEmbedding
 from sglang_neuron.mem_cache.kv_cache import KVSpec, LayerSpec
 from sglang_neuron.models.transformer import weights
 from sglang_neuron.models.transformer.config import DTYPE, TransformerConfig
-from sglang_neuron.ops.attention.attention_decode_paged import attention_decode_paged, paged_decode_inputs
+from sglang_neuron.ops.attention.attention_decode_paged import (attention_decode_paged, from_inter_layer,
+                                                               paged_decode_inputs, to_inter_layer)
 from sglang_neuron.ops.attention.qkv_paged import qkv_paged
 from sglang_neuron.parallel import collectives as neuron_collectives
 from sglang_neuron.parallel import groups
 from sglang_neuron.utils.checkpoints import SafetensorsCheckpoint
+from sglang_neuron.utils.hardware_config import get_logical_nc_config
 from sglang_neuron.utils.weight_loader import set_weight_loader
 
 
 # QWEN3_VL_MOE_ATTN_FUSED_NORM=1: decode attention applies the input RMSNorm inside its kernel (no torch norm first)
 ATTN_FUSED_NORM_ENV = "QWEN3_VL_MOE_ATTN_FUSED_NORM"
+# QWEN3_VL_MOE_T_LAYOUT=1 (decode, with the fused input norm and a fused MoE block): the residual stream stays in the
+# kernels' inter-layer layout [128, lnc, H // lnc // 128, B] from the embedding to the final norm
+T_LAYOUT_ENV = "QWEN3_VL_MOE_T_LAYOUT"
 
 
 class RMSNorm(nn.Module):
@@ -140,9 +146,12 @@ class Attention(nn.Module):
         return neuron_collectives.all_reduce(self.attn_tp_group, out)
 
     def decode(self, x, cos, sin, inputs, norm=None):
-        """``norm``: the layer's input RMSNorm, applied by the kernel to the raw ``x`` (else ``x`` is already normed)."""
+        """``norm``: the layer's input RMSNorm, applied by the kernel to the raw ``x`` (else ``x`` is already normed).
+        A 4-d ``x`` is the residual stream in the kernels' inter-layer layout; the result is then in it too."""
+        transposed = x.dim() == 4
         out = attention_decode_paged(
-            x.unsqueeze(1),
+            x if transposed else x.unsqueeze(1),
+            transposed=transposed,
             rms_gamma=None if norm is None else norm.weight.reshape(1, -1),
             rms_eps=None if norm is None else norm.eps,
             w_qkv=self.qkv_weight,
@@ -256,6 +265,11 @@ class TransformerForCausalLM(nn.Module):
                                          kv_heads=attn.num_kv_heads, q_heads=attn.num_heads,
                                          page=first["block_size"])
             fused_norm = os.environ.get(ATTN_FUSED_NORM_ENV, "0") == "1"
+            t_layout = fused_norm and os.environ.get(T_LAYOUT_ENV, "0") == "1"
+            if t_layout:
+                lnc = get_logical_nc_config()
+                print(f"KMM model trace: inter-layer layout lnc={lnc}", file=sys.stderr, flush=True)
+                hidden = to_inter_layer(hidden, lnc)
             for layer in self.layers:
                 if fused_norm:
                     def attend(x, norm, a=layer.self_attn):
@@ -266,6 +280,8 @@ class TransformerForCausalLM(nn.Module):
                     def attend(x, a=layer.self_attn):
                         return a.decode(x, cos, sin, inputs)
                 hidden = layer(hidden, attend)
+            if t_layout:
+                hidden = from_inter_layer(hidden)
         else:
             for layer in self.layers:
                 md = attn_metadata[layer.self_attn.name]

@@ -63,23 +63,24 @@ def paged_decode_inputs(block_table: Tensor, slots: Tensor, positions: Tensor, *
 @nki.jit
 def _attention_block_tkg(X, W_qkv, bias_qkv, q_norm, k_norm, norm_eps, cos, sin, active_blocks_table, K_cache,
                          V_cache, attention_mask, kv_cache_update_idx, pos_ids, max_context_len, softmax_scale,
-                         W_out, rms_gamma=None, rms_eps=None):
+                         W_out, rms_gamma=None, rms_eps=None, transposed=False):
     import sys
 
     qk_norm = q_norm is not None
     from sglang_neuron.ops.attention import attn_hwdge
 
-    print(f"KMM attention trace: fused input norm={int(rms_gamma is not None)} hwdge={int(attn_hwdge.enabled())}",
+    print(f"KMM attention trace: fused input norm={int(rms_gamma is not None)} hwdge={int(attn_hwdge.enabled())} "
+          f"transposed={int(transposed)}",
           file=sys.stderr, flush=True)
     with attn_hwdge.maybe():
         return _attention_block_tkg_call(X, W_qkv, bias_qkv, q_norm, k_norm, norm_eps, cos, sin, active_blocks_table,
                                          K_cache, V_cache, attention_mask, kv_cache_update_idx, pos_ids,
-                                         max_context_len, softmax_scale, W_out, rms_gamma, rms_eps, qk_norm)
+                                         max_context_len, softmax_scale, W_out, rms_gamma, rms_eps, qk_norm, transposed)
 
 
 def _attention_block_tkg_call(X, W_qkv, bias_qkv, q_norm, k_norm, norm_eps, cos, sin, active_blocks_table, K_cache,
                               V_cache, attention_mask, kv_cache_update_idx, pos_ids, max_context_len, softmax_scale,
-                              W_out, rms_gamma, rms_eps, qk_norm):
+                              W_out, rms_gamma, rms_eps, qk_norm, transposed):
     return attention_block_tkg(
         X=X,
         X_hidden_dim_actual=None,
@@ -115,8 +116,9 @@ def _attention_block_tkg_call(X, W_qkv, bias_qkv, q_norm, k_norm, norm_eps, cos,
         quantization_type_out=QuantizationType.NONE,
         weight_dequant_scale_out=None,
         input_dequant_scale_out=None,
-        transposed_out=False,
+        transposed_out=transposed,
         out_in_sb=False,
+        transposed_in=transposed,
         softmax_scale=softmax_scale,
         pos_ids=pos_ids,
         max_context_len=max_context_len,
@@ -126,12 +128,20 @@ def _attention_block_tkg_call(X, W_qkv, bias_qkv, q_norm, k_norm, norm_eps, cos,
 def attention_decode_paged(x: Tensor, *, w_qkv: Tensor, bias_qkv: Tensor | None, q_norm: Tensor | None,
                            k_norm: Tensor | None, norm_eps: float, cos: Tensor, sin: Tensor, k_cache: Tensor,
                            v_cache: Tensor, inputs: PagedDecodeInputs, softmax_scale: float, w_out: Tensor,
-                           rms_gamma: Tensor | None = None, rms_eps: float | None = None) -> Tensor:
+                           rms_gamma: Tensor | None = None, rms_eps: float | None = None,
+                           transposed: bool = False) -> Tensor:
     """One decode attention layer of x [B, 1, H] (already normed): returns [B, H], this rank's partial of the output
     projection. ``w_qkv`` [H, (q + 2 kv) * d] packs Q, K and V on its output dim, ``bias_qkv`` [1, (q + 2 kv) * d],
     ``q_norm``/``k_norm`` [1, d] the per-head RMSNorm gammas (None for a model without QK norm), cos/sin [d / 2, B, 1]
     the contiguous-halves RoPE tables (a partial RoPE pads its tail with cos 1 and sin 0), ``w_out`` [q * d, H]. The
-    caches are written in place."""
+    caches are written in place. ``transposed``: x and the result are the residual stream in the kernels' inter-layer
+    layout [128, lnc, H // lnc // 128, B] (see to_inter_layer), so no layout conversion runs inside the kernel."""
+    if transposed and not can_run_kernel(x):
+        out = attention_decode_paged(from_inter_layer(x).unsqueeze(1), w_qkv=w_qkv, bias_qkv=bias_qkv, q_norm=q_norm,
+                                     k_norm=k_norm, norm_eps=norm_eps, cos=cos, sin=sin, k_cache=k_cache,
+                                     v_cache=v_cache, inputs=inputs, softmax_scale=softmax_scale, w_out=w_out,
+                                     rms_gamma=rms_gamma, rms_eps=rms_eps)
+        return to_inter_layer(out, x.shape[1])
     args = dict(W_qkv=w_qkv, bias_qkv=bias_qkv, q_norm=q_norm, k_norm=k_norm, norm_eps=norm_eps, cos=cos, sin=sin,
                 active_blocks_table=inputs.table, K_cache=k_cache, V_cache=v_cache,
                 attention_mask=inputs.active_mask, kv_cache_update_idx=inputs.update_idx, pos_ids=inputs.pos_ids,
@@ -144,8 +154,22 @@ def attention_decode_paged(x: Tensor, *, w_qkv: Tensor, bias_qkv: Tensor | None,
             args.update(rms_gamma=rms_gamma, rms_eps=rms_eps)
     if not can_run_kernel(x):
         return _torch_attention_decode_paged(x, **args)
+    if transposed:
+        args.update(transposed=True)
     out, _, _ = wrap_nki(_attention_block_tkg)[get_logical_nc_config()](x, **args)
     return out
+
+
+def to_inter_layer(x: Tensor, lnc: int) -> Tensor:
+    """[B, H] -> [128, lnc, H // lnc // 128, B], element [h0, p, h1, b] = x[b, p * H / lnc + h0 * H1 + h1]: the
+    layout attention_block_tkg (transposed_in/out) and moe_block_tkg (_128_Nprgs_Hfree_T) read and write."""
+    b, h = x.shape
+    return x.reshape(b, lnc, 128, h // lnc // 128).permute(2, 1, 3, 0).contiguous()
+
+
+def from_inter_layer(x: Tensor) -> Tensor:
+    """The inverse of to_inter_layer: [128, lnc, H1, B] -> [B, H]."""
+    return x.permute(3, 1, 0, 2).reshape(x.shape[3], -1)
 
 
 def _rms(x: Tensor, gamma: Tensor, eps: float) -> Tensor:

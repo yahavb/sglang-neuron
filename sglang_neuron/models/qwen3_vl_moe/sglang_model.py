@@ -140,7 +140,9 @@ class FusedBlockMoE(FusedExpertsMoE):
 
         out = selective.fused_moe_block(x, gamma=self.norm.weight, eps=self.norm.eps, router_weight_t=self.router_weight,
                                         gate_up=self.gate_up_weight, down=self.down_weight, top_k=self.top_k,
-                                        norm_topk_prob=self.norm_topk_prob)
+                                        norm_topk_prob=self.norm_topk_prob,
+                                        # a 4-d x is the residual stream in the kernels' inter-layer layout
+                                        transposed=x.dim() == 4)
         return neuron_collectives.all_reduce(self.attn_tp_group, out)
 
 

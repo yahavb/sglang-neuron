@@ -9,7 +9,7 @@ dimension split over the attention TP ranks instead."""
 import nki
 import torch
 from nkilib.core.moe.moe_tkg.moe_tkg import moe_tkg
-from nkilib.core.utils.common_types import ActFnType, ExpertAffinityScaleMode
+from nkilib.core.utils.common_types import ActFnType, ExpertAffinityScaleMode, MoEBlockIOLayout
 from torch import Tensor
 
 from sglang_neuron.backend.stack import wrap_nki
@@ -42,7 +42,9 @@ def selective_moe_experts(hidden: Tensor, *, gate_up: Tensor, down: Tensor, affi
 
 @nki.jit
 def _moe_block_tkg_selective(inp, gamma, router_weights, expert_gate_up_weights, expert_down_weights, eps, top_k,
-                             norm_topk_prob):
+                             norm_topk_prob, transposed=False):
+    import sys
+
     from nkilib.core.moe_block.moe_block_tkg import moe_block_tkg
     from nkilib.core.utils.common_types import RouterActFnType
     import contextlib
@@ -57,6 +59,8 @@ def _moe_block_tkg_selective(inp, gamma, router_weights, expert_gate_up_weights,
         patch = kmm.column_tiled_gate_up()
     else:
         patch = contextlib.nullcontext()
+    layout = MoEBlockIOLayout._128_Nprgs_Hfree_T if transposed else MoEBlockIOLayout.B_S_H
+    print(f"KMM moe block trace: transposed={int(transposed)}", file=sys.stderr, flush=True)
     with patch:
         return moe_block_tkg(
             inp=inp, gamma=gamma, router_weights=router_weights,
@@ -64,15 +68,28 @@ def _moe_block_tkg_selective(inp, gamma, router_weights, expert_gate_up_weights,
             eps=eps, top_k=top_k,
             router_act_fn=RouterActFnType.SOFTMAX, router_pre_norm=True, norm_topk_prob=norm_topk_prob,
             expert_affinities_scaling_mode=ExpertAffinityScaleMode.POST_SCALE, hidden_act_fn=ActFnType.SiLU,
-            router_mm_dtype=nl.bfloat16, is_all_expert=False,
+            router_mm_dtype=nl.bfloat16, is_all_expert=False, inp_layout=layout, outp_layout=layout,
         )
 
 
 def fused_moe_block(x: Tensor, *, gamma: Tensor, eps: float, router_weight_t: Tensor, gate_up: Tensor, down: Tensor,
-                    top_k: int, norm_topk_prob: bool) -> Tensor:
+                    top_k: int, norm_topk_prob: bool, transposed: bool = False) -> Tensor:
     """One decode layer's MoE in one kernel (nkilib moe_block_tkg, as vLLM Neuron's Qwen3-MoE calls it): the
     post-attention RMSNorm of x [T, H] with gamma [H], the softmax top-k router (renormalized), and only the routed
-    experts; [T, H] before the TP all-reduce. On a CPU: the same math in torch."""
+    experts; [T, H] before the TP all-reduce. On a CPU: the same math in torch. ``transposed``: x and the result are
+    in the kernels' inter-layer layout [128, lnc, H // lnc // 128, T] (attention_decode_paged.to_inter_layer)."""
+    if transposed and not can_run_kernel(x):
+        from sglang_neuron.ops.attention.attention_decode_paged import from_inter_layer, to_inter_layer
+
+        out = fused_moe_block(from_inter_layer(x), gamma=gamma, eps=eps, router_weight_t=router_weight_t,
+                              gate_up=gate_up, down=down, top_k=top_k, norm_topk_prob=norm_topk_prob)
+        return to_inter_layer(out, x.shape[1])
+    if transposed:
+        out = wrap_nki(_moe_block_tkg_selective)[get_logical_nc_config()](
+            inp=x, gamma=gamma.reshape(1, -1).to(torch.float32), router_weights=router_weight_t,
+            expert_gate_up_weights=gate_up, expert_down_weights=down, eps=eps, top_k=top_k,
+            norm_topk_prob=norm_topk_prob, transposed=True)
+        return (out[0] if isinstance(out, (tuple, list)) else out).reshape(x.shape)
     if not can_run_kernel(x):
         normed = (x.float() * torch.rsqrt(x.float().pow(2).mean(-1, keepdim=True) + eps) * gamma.float()).to(x.dtype)
         probs = torch.softmax((normed @ router_weight_t).float(), dim=-1)
