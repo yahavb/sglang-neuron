@@ -71,7 +71,9 @@ def _attention_block_tkg(X, W_qkv, bias_qkv, q_norm, k_norm, norm_eps, cos, sin,
 
     print(f"KMM attention trace: fused input norm={int(rms_gamma is not None)} hwdge={int(attn_hwdge.enabled())}",
           file=sys.stderr, flush=True)
-    with attn_hwdge.maybe():
+    from sglang_neuron.ops.attention import qk_gamma_prefetch
+
+    with attn_hwdge.maybe(), qk_gamma_prefetch.prefetch():
         return _attention_block_tkg_call(X, W_qkv, bias_qkv, q_norm, k_norm, norm_eps, cos, sin, active_blocks_table,
                                          K_cache, V_cache, attention_mask, kv_cache_update_idx, pos_ids,
                                          max_context_len, softmax_scale, W_out, rms_gamma, rms_eps, qk_norm)
