@@ -128,7 +128,7 @@ class FusedBlockMoE(FusedExpertsMoE):
         from sglang_neuron.models.qwen3_vl_moe import selective
         from sglang_neuron.parallel import collectives as neuron_collectives
 
-        out = selective.fused_moe_block(x, gamma=self.norm.weight, eps=self.norm.eps, router_weight=self.router_weight,
+        out = selective.fused_moe_block(x, gamma=self.norm.weight, eps=self.norm.eps, router_weight_t=self.router_weight,
                                         gate_up=self.gate_up_weight, down=self.down_weight, top_k=self.top_k,
                                         norm_topk_prob=self.norm_topk_prob)
         return neuron_collectives.all_reduce(self.attn_tp_group, out)
@@ -142,6 +142,11 @@ class Qwen3VLMoeTextGraph(Qwen3MoeGraph):
                 raise ValueError(f"{FUSED_ENV}=1 runs the selective kernel: set {SELECTIVE_ENV}=1 and --ep-size 1")
             for layer in self.layers:
                 layer.mlp.__class__ = FusedBlockMoE
+                # the kernel takes the router as [H, E]: store it so, instead of transposing it on every decode step
+                e, h = layer.mlp.router_weight.shape
+                router_t = nn.Parameter(torch.empty(h, e, dtype=layer.mlp.router_weight.dtype), requires_grad=False)
+                set_weight_loader(router_t, SafetensorsWeightLoader(transform=lambda s, rank: s[0][:].t().contiguous()))
+                layer.mlp.router_weight = router_t
                 layer.post_attention_layernorm = _NormedInput(layer.post_attention_layernorm)
                 object.__setattr__(layer.mlp, "norm", layer.post_attention_layernorm)
 

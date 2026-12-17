@@ -57,14 +57,14 @@ def _moe_block_tkg_selective(inp, gamma, router_weights, expert_gate_up_weights,
     )
 
 
-def fused_moe_block(x: Tensor, *, gamma: Tensor, eps: float, router_weight: Tensor, gate_up: Tensor, down: Tensor,
+def fused_moe_block(x: Tensor, *, gamma: Tensor, eps: float, router_weight_t: Tensor, gate_up: Tensor, down: Tensor,
                     top_k: int, norm_topk_prob: bool) -> Tensor:
     """One decode layer's MoE in one kernel (nkilib moe_block_tkg, as vLLM Neuron's Qwen3-MoE calls it): the
     post-attention RMSNorm of x [T, H] with gamma [H], the softmax top-k router (renormalized), and only the routed
     experts; [T, H] before the TP all-reduce. On a CPU: the same math in torch."""
     if not can_run_kernel(x):
         normed = (x.float() * torch.rsqrt(x.float().pow(2).mean(-1, keepdim=True) + eps) * gamma.float()).to(x.dtype)
-        probs = torch.softmax((normed @ router_weight.t()).float(), dim=-1)
+        probs = torch.softmax((normed @ router_weight_t).float(), dim=-1)
         w, idx = torch.topk(probs, top_k, dim=-1)
         if norm_topk_prob:
             w = w / w.sum(-1, keepdim=True)
@@ -72,7 +72,7 @@ def fused_moe_block(x: Tensor, *, gamma: Tensor, eps: float, router_weight: Tens
         rank = torch.zeros((1, 1), dtype=torch.int32, device=x.device)
         return moe_experts(normed, gate_up=gate_up, down=down, affinities=aff, index=idx.to(torch.int32), rank_id=rank)
     out = wrap_nki(_moe_block_tkg_selective)[get_logical_nc_config()](
-        inp=x.unsqueeze(0), gamma=gamma.reshape(1, -1).to(torch.float32), router_weights=router_weight.t().contiguous(),
+        inp=x.unsqueeze(0), gamma=gamma.reshape(1, -1).to(torch.float32), router_weights=router_weight_t,
         expert_gate_up_weights=gate_up, expert_down_weights=down, eps=eps, top_k=top_k, norm_topk_prob=norm_topk_prob)
     if isinstance(out, (tuple, list)):
         out = out[0]
