@@ -215,15 +215,18 @@ def _selective_expert_moe_tkg(
         nisa.dma_copy(dst=expert_idx, src=expert_index_input[0 : dims.T, 0 : dims.K])  # indices have to be in SBUF
 
     eager_aff = getattr(params.expert_params, "expert_affinities_eager", None)
+    # moe_block_tkg passes an (unfilled) eager buffer in every selective call: use it only when kmm.py's router
+    # handoff filled it with the top-k values
     use_eager = (
         eager_aff is not None
+        and os.environ.get("_QWEN3_VL_MOE_EAGER_LIVE", "0") == "1"
         and os.environ.get(BATCHED_ENV, "0") == "1"
         and os.environ.get(DOWN_NOSWAP_ENV, "0") == "1"
         and os.environ.get(FUSED_GATE_UP_ENV, "0") == "1"
         and T == 1
     )
     print(f"KMM selective trace: eager_affinities={int(use_eager)}", file=sys.stderr, flush=True)
-    if eager_aff is not None and not use_eager:
+    if os.environ.get("_QWEN3_VL_MOE_EAGER_LIVE", "0") == "1" and not use_eager:
         kernel_assert(False, "eager affinities need the batched experts at T = 1")
 
     expert_affinities_sb = None if use_eager else sbm.alloc_stack(
