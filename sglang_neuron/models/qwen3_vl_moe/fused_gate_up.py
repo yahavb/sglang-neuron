@@ -19,17 +19,22 @@ from nkilib.core.utils.kernel_assert import kernel_assert
 from nkilib.core.utils.kernel_helpers import get_nl_act_fn_from_type
 
 DOWN_LOAD_SCALAR_ENV = "QWEN3_VL_MOE_DOWN_LOAD_SCALAR"
+# QWEN3_VL_MOE_LOAD_SPREAD=1 (batched experts): every third expert's gate/up and down loads go out as software-DGE DMAs
+# on GpSimd, a third issue queue next to Sync (gate/up) and Scalar (down). Each dynamic-index load costs ~0.6 us of
+# serial issue (index register load, address math, trigger); 16 a token on two queues was ~9 us at TP16.
+LOAD_SPREAD_ENV = "QWEN3_VL_MOE_LOAD_SPREAD"
 
 
-def fused_gate_up_load(gate_up_w, dims, sbm, name="fgu_w"):
-    """One hwdge load of this shard's H rows of one expert's [H, 2, I] gate/up into SBUF [H0, H1_shard, 2, I]."""
+def fused_gate_up_load(gate_up_w, dims, sbm, name="fgu_w", dma_kw=None):
+    """One hwdge load of this shard's H rows of one expert's [H, 2, I] gate/up into SBUF [H0, H1_shard, 2, I].
+    dma_kw: overrides for the dma_copy (e.g. a software-DGE load on GpSimd)."""
     H0, I, H1s = dims.H0, dims.I, dims.H1_shard
     h_offset = dims.H1_offset * H0
     w_view = gate_up_w.slice(dim=0, start=h_offset, end=h_offset + dims.H_per_shard).reshape_dim(
         dim=0, shape=(H0, H1s)
     )
     w_sb = sbm.alloc_stack((H0, H1s, 2, I), dtype=gate_up_w.dtype, name=name, buffer=nl.sbuf)
-    nisa.dma_copy(dst=w_sb, src=w_view, dge_mode=nisa.dge_mode.hwdge)
+    nisa.dma_copy(dst=w_sb, src=w_view, **(dma_kw or {"dge_mode": nisa.dge_mode.hwdge}))
     return w_sb
 
 
@@ -202,20 +207,25 @@ def batched_experts_t1(hidden, expert_idx, token_idx, gate_up_all, down_all, aff
     # every load in flight before any compute. QWEN3_VL_MOE_DOWN_LOAD_SCALAR=1: the down loads go out on the Scalar
     # engine's hardware DGE queue, so they run alongside the gate/up loads on the Sync queue instead of behind them
     dn_kw = {"engine": nisa.engine.scalar} if os.environ.get(DOWN_LOAD_SCALAR_ENV, "0") == "1" else {}
-    print(f"KMM batched trace: down_load_scalar={int(bool(dn_kw))}", file=sys.stderr, flush=True)
+    spread = os.environ.get(LOAD_SPREAD_ENV, "0") == "1"
+    sw_kw = {"dge_mode": nisa.dge_mode.swdge, "engine": nisa.engine.gpsimd}
+    on_sw = [k for k in range(K) if spread and k % 3 == 2]
+    print(f"KMM batched trace: down_load_scalar={int(bool(dn_kw))} load_spread={int(spread)} gpsimd experts={on_sw}",
+          file=sys.stderr, flush=True)
     gu_w, dn_w = [], []
     for j in range(P):
         dn_w.append(sbm.alloc_stack((W, Hs), dtype=down_all.dtype, name=f"bx_dn_{j}", buffer=nl.sbuf))
     off = dims.H1_offset * H0
     for k in range(K):
         off_k = expert_idx.ap(pattern=[[K, 1], [1, 1]], offset=token_idx * K + k)
-        gu_w.append(fused_gate_up_load(gate_up_all.select(dim=0, index=off_k), dims, sbm, name=f"bx_gu_{k}"))
+        sw = k in on_sw
+        gu_w.append(fused_gate_up_load(gate_up_all.select(dim=0, index=off_k), dims, sbm, name=f"bx_gu_{k}",
+                                       dma_kw=sw_kw if sw else None))
         r = (k % 2) * I
         nisa.dma_copy(
             dst=dn_w[k // 2].slice(dim=0, start=r, end=r + I),
             src=down_all.select(dim=0, index=off_k).slice(dim=1, start=off, end=off + Hs),
-            dge_mode=nisa.dge_mode.hwdge,
-            **dn_kw,
+            **(sw_kw if sw else dict(dge_mode=nisa.dge_mode.hwdge, **dn_kw)),
         )
 
     # gate/up: [1, K * 2I] over PSUM banks 0.. (per_bank experts a bank)
