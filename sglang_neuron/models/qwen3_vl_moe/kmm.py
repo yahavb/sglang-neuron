@@ -43,8 +43,16 @@ def column_tiled_gate_up():
         return real_gate_up(*args, **kwargs)
 
     print("KMM column tiling: tracing with the patch", file=sys.stderr, flush=True)
+    # the column-tiling weight load is a static DMA (all-expert addresses are known at compile time); a selected
+    # expert's address comes from the router at run time, so it needs the hardware DGE, as the swap path uses
+    import nki.isa as nisa
+    from nkilib.core.moe.moe_tkg import mlp_tkg_gate_up_projection as gate_up_mod
+
+    real_dge = gate_up_mod._DGE_MODE_NONE
     moe_tkg_mod.MLPParameters, sel_mod.process_gate_up_projection = ColumnTiledParams, gate_up
+    gate_up_mod._DGE_MODE_NONE = nisa.dge_mode.hwdge
     try:
         yield
     finally:
         moe_tkg_mod.MLPParameters, sel_mod.process_gate_up_projection = real_params, real_gate_up
+        gate_up_mod._DGE_MODE_NONE = real_dge
