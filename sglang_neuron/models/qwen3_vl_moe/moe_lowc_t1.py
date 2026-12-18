@@ -36,6 +36,8 @@ _Q = os.environ.get("QWEN3_VL_LOWC_T1_Q", "sa")
 SPLIT = os.environ.get("QWEN3_VL_LOWC_T1_SPLIT", "1") == "1"
 # down-row DMA queue of slot k: QWEN3_VL_LOWC_T1_QD[k % len] (default: the slot's gate/up queue, one register load)
 _QD = os.environ.get("QWEN3_VL_LOWC_T1_QD", "") or _Q
+# QWEN3_VL_LOWC_T1_GUS=n: each slot's gate/up rows as n column-chunk DMAs, chunk i on queue Q[(k + i) % len]
+GUS = int(os.environ.get("QWEN3_VL_LOWC_T1_GUS", "1"))
 # QWEN3_VL_LOWC_T1_OOB=0: weight DMAs without the out-of-range check (the ids are always in range)
 OOB = os.environ.get("QWEN3_VL_LOWC_T1_OOB", "1") == "1"
 # cross-core exchange (QWEN3_VL_LOWC_T1_X): q4 (default) = H half a, block b of the down output in PE column tile
@@ -192,6 +194,11 @@ def moe_lowc_t1(x, gamma, router_w, w_all, eps=1e-6):
         nisa.register_load(r, idx8[0:1, s + nc * k : s + nc * k + 1])
         regs.append(r)
         src = w_all.select(dim=0, index=r)
+        if SPLIT and GUS > 1:
+            cw = GU // GUS
+            for i in range(GUS):
+                _wdma(wgu[:, k, i * cw : (i + 1) * cw], src[:, i * cw : (i + 1) * cw], _Q[(k + i) % len(_Q)])
+            continue
         _wdma(wgu[:, k, :], src[:, 0:GU] if SPLIT else src, _Q[k % len(_Q)])
     if SPLIT:
         for k in range(NSL):
