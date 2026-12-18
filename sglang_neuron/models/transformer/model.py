@@ -38,6 +38,9 @@ def all_reduce_rows(group, out, rows=None):
     first rows and passes the padding rows through unreduced."""
     if rows is None or rows >= out.shape[0]:
         return neuron_collectives.all_reduce(group, out)
+    if os.environ.get("QWEN3_VL_PREFILL_AR_REAL_INPLACE", "0") == "1":
+        # write the reduced rows back over out's first rows (no new [T, H] tensor for the padding rows)
+        return out.slice_scatter(neuron_collectives.all_reduce(group, out[:rows]), dim=0, start=0, end=rows)
     return torch.cat([neuron_collectives.all_reduce(group, out[:rows]), out[rows:]], dim=0)
 
 class RMSNorm(nn.Module):
