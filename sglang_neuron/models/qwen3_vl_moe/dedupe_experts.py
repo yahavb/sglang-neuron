@@ -13,8 +13,8 @@ Per layer, on device:
   [Tl, E + 1] table M * affinities
 - slots stream in chunks of 8 through two load buffers: gate/up has the Tl tokens' H tile stationary and each slot's
   [128 H, 2I] weights moving, so a slot's gate/up lands as [Tl, 2I]
-- a padded slot's gate/up PSUM columns hold whatever its stale weights gave, so the PSUM copy is a range select that
-  writes 0 past column U * 2I (a select, not a multiply: 0 * NaN is NaN)
+- a padded slot's gate/up PSUM columns hold whatever its stale weights gave, so after the PSUM copy a predicated copy
+  writes 0 over them (a select, not a multiply: 0 * NaN is NaN)
 - down: two slots stacked on the contraction partitions, act [2I, Tl] stationary, [2I, 512] weight columns moving,
   all slots summed into one [Tl, H] PSUM accumulator. A padded slot's activation is exactly 0, but its stale down rows
   still enter the matmul, so they must be finite: chunk 0 is always full (one token alone has K distinct experts),
@@ -101,10 +101,8 @@ def dedupe_experts_tkg(
     nisa.tensor_copy(dst=ub_i, src=ub_ps[0:Tl, 0:S])
     A = sb((Tl, S), f32, "dd_a")
     nisa.nc_n_gather(dst=A, data=wtab, indices=ub_i)
-    bound = sb((Tl, 1), f32, "dd_bound")  # U * 2I: first gate/up column past the last real slot
-    nisa.tensor_scalar(dst=bound, data=ub_ps[0:Tl, S : S + 1], op0=nl.multiply, operand0=float(W))
-    zero_c = sb((Tl, 1), f32, "dd_zero_c")
-    nisa.memset(zero_c, value=0.0)
+    pad = sb((Tl, S), nl.uint8, "dd_pad")  # 1 where the slot is padding (its gather index is E)
+    nisa.tensor_scalar(dst=pad, data=ub_ps[0:Tl, 0:S], op0=nl.equal, operand0=float(E))
 
     # ---- weights: two load buffers of CH slots ----
     gu_buf = [[sb((H0, H1, 2, I), wdt, f"dd_gu{b}_{j}") for j in range(CH)] for b in range(2)]
@@ -149,11 +147,12 @@ def dedupe_experts_tkg(
         gu = sb((Tl, CH * W), f32, f"dd_gu_sb{c}")
         for q in range(nbank):
             j0, j1 = q * per_bank, min(CH, (q + 1) * per_bank)
-            nisa.range_select(
-                dst=gu[0:Tl, j0 * W : j1 * W], on_true_tile=gu_ps[q][0:Tl, 0 : (j1 - j0) * W],
-                comp_op0=nl.greater_equal, comp_op1=nl.less, bound0=zero_c, bound1=bound,
-                range_start=(c * CH + j0) * W, on_false_value=0.0,
-            )
+            nisa.tensor_copy(dst=gu[0:Tl, j0 * W : j1 * W], src=gu_ps[q][0:Tl, 0 : (j1 - j0) * W])
+        # padded slots: 0 written over whatever their stale weights gave (a select: 0 * NaN would be NaN)
+        nisa.tensor_copy_predicated(
+            dst=gu.reshape_dim(dim=1, shape=(CH, W)), src=0.0,
+            predicate=pad.ap(pattern=[[S, Tl], [1, CH], [0, W]], offset=c * CH),
+        )
         g4 = gu.reshape_dim(dim=1, shape=(CH, 2, I))
         gate_v, up_v = g4.select(dim=2, index=0), g4.select(dim=2, index=1)  # [Tl, CH, I]
         _clamp_lower_upper_limit(gate_v, gate_clamp[0], gate_clamp[1])
