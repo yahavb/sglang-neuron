@@ -1151,6 +1151,13 @@ class NeuronModelRuntime:
         if md.is_prefill and getattr(self, "_moe_static_blocks", None) is not None:
             # the prefill block ladder's rung (a trace-time int: its own graph)
             full_md["moe_static_blocks"] = self._moe_static_blocks
+            if os.environ.get("QWEN3_VL_PREFILL_AR_REAL", "0") == "1":
+                # the rung's real-token bound, rounded up to 128 rows: the graph all-reduces only those rows (the rest
+                # are padding, whose KV lands in the reserved page 0 and whose rows no real token reads)
+                for max_real, blocks in self._prefill_moe_ladder().get(bucket, ()):
+                    if blocks == self._moe_static_blocks:
+                        full_md["prefill_real_rows"] = min(bucket, -(-max_real // 128) * 128)
+                        break
         if bounds is not None:
             full_md.update(dcp_kv_end=dcp_d[("full", "end")], dcp_active_owner=dcp_d[("full", "owner")])
         window_md: Dict[object, dict] = {}

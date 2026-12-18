@@ -32,6 +32,14 @@ from sglang_neuron.utils.weight_loader import set_weight_loader
 ATTN_FUSED_NORM_ENV = "QWEN3_VL_MOE_ATTN_FUSED_NORM"
 
 
+
+def all_reduce_rows(group, out, rows=None):
+    """all_reduce of out [T, H]; ``rows`` (a trace-time int, the prefill ladder rung's real-token bound) reduces only the
+    first rows and passes the padding rows through unreduced."""
+    if rows is None or rows >= out.shape[0]:
+        return neuron_collectives.all_reduce(group, out)
+    return torch.cat([neuron_collectives.all_reduce(group, out[:rows]), out[rows:]], dim=0)
+
 class RMSNorm(nn.Module):
     def __init__(self, size: int, eps: float):
         super().__init__()
@@ -137,7 +145,7 @@ class Attention(nn.Module):
             sink=None,
         )
         out = out.transpose(0, 1).reshape(tokens, -1) @ self.o_weight
-        return neuron_collectives.all_reduce(self.attn_tp_group, out)
+        return all_reduce_rows(self.attn_tp_group, out, md.get("prefill_real_rows"))
 
     def decode(self, x, cos, sin, inputs, norm=None):
         """``norm``: the layer's input RMSNorm, applied by the kernel to the raw ``x`` (else ``x`` is already normed)."""

@@ -68,7 +68,9 @@ class Qwen3MoeGraph(TransformerForCausalLM):
             if static_blocks is None:
                 h = layer.mlp(layer.post_attention_layernorm(hidden), real=real)
             else:
-                h, f = layer.mlp(layer.post_attention_layernorm(hidden), real=real, static_blocks=static_blocks)
+                rows = md.get("prefill_real_rows")
+                kw = {} if rows is None else {"ar_rows": rows}
+                h, f = layer.mlp(layer.post_attention_layernorm(hidden), real=real, static_blocks=static_blocks, **kw)
                 filled.append(f)
             if layer.post_mlp_layernorm is not None:
                 h = layer.post_mlp_layernorm(h)
