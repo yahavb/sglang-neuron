@@ -23,6 +23,10 @@ DOWN_LOAD_SCALAR_ENV = "QWEN3_VL_MOE_DOWN_LOAD_SCALAR"
 # on GpSimd, a third issue queue next to Sync (gate/up) and Scalar (down). Each dynamic-index load costs ~0.6 us of
 # serial issue (index register load, address math, trigger); 16 a token on two queues was ~9 us at TP16.
 LOAD_SPREAD_ENV = "QWEN3_VL_MOE_LOAD_SPREAD"
+# batched experts: stack all K experts' down rows on full 128-partition tiles (K*I rows over ceil(K*I/128) tiles, an
+# expert may straddle two tiles) instead of two experts a tile; the down output sums over experts, so fewer, fuller
+# down matmuls give the same result
+DOWN_STACK128_ENV = "QWEN3_VL_MOE_DOWN_STACK128"
 
 
 def fused_gate_up_load(gate_up_w, dims, sbm, name="fgu_w", dma_kw=None):
@@ -210,23 +214,38 @@ def batched_experts_t1(hidden, expert_idx, token_idx, gate_up_all, down_all, aff
     spread = os.environ.get(LOAD_SPREAD_ENV, "0") == "1"
     sw_kw = {"dge_mode": nisa.dge_mode.swdge}  # software DGE runs on GpSimd; engine= is hwdge-only
     on_sw = [k for k in range(K) if spread and k % 3 == 2]
-    print(f"KMM batched trace: down_load_scalar={int(bool(dn_kw))} load_spread={int(spread)} gpsimd experts={on_sw}",
+    print(f"KMM batched trace: down_stack128={int(os.environ.get(DOWN_STACK128_ENV, '0') == '1')} "
+          f"down_load_scalar={int(bool(dn_kw))} load_spread={int(spread)} gpsimd experts={on_sw}",
           file=sys.stderr, flush=True)
+    stack128 = os.environ.get(DOWN_STACK128_ENV, "0") == "1"
+    pmax = dims._pmax
+    R = K * I
+    NT = (R + pmax - 1) // pmax if stack128 else P  # down tiles
+    rows_t = [min(pmax, R - t * pmax) for t in range(NT)] if stack128 else [W] * P
     gu_w, dn_w = [], []
-    for j in range(P):
-        dn_w.append(sbm.alloc_stack((W, Hs), dtype=down_all.dtype, name=f"bx_dn_{j}", buffer=nl.sbuf))
+    for j in range(NT):
+        dn_w.append(sbm.alloc_stack((pmax if stack128 else W, Hs), dtype=down_all.dtype, name=f"bx_dn_{j}",
+                                    buffer=nl.sbuf))
     off = dims.H1_offset * H0
     for k in range(K):
         off_k = expert_idx.ap(pattern=[[K, 1], [1, 1]], offset=token_idx * K + k)
         sw = k in on_sw
         gu_w.append(fused_gate_up_load(gate_up_all.select(dim=0, index=off_k), dims, sbm, name=f"bx_gu_{k}",
                                        dma_kw=sw_kw if sw else None))
-        r = (k % 2) * I
-        nisa.dma_copy(
-            dst=dn_w[k // 2].slice(dim=0, start=r, end=r + I),
-            src=down_all.select(dim=0, index=off_k).slice(dim=1, start=off, end=off + Hs),
-            **(sw_kw if sw else dict(dge_mode=nisa.dge_mode.hwdge, **dn_kw)),
-        )
+        dkw = sw_kw if sw else dict(dge_mode=nisa.dge_mode.hwdge, **dn_kw)
+        dsrc = down_all.select(dim=0, index=off_k).slice(dim=1, start=off, end=off + Hs)
+        if stack128:
+            # expert k's rows k*I .. (k+1)*I of the stacked down: one piece a tile it lands on
+            g0 = k * I
+            while g0 < (k + 1) * I:
+                t, p0 = divmod(g0, pmax)
+                g1 = min((k + 1) * I, (t + 1) * pmax)
+                nisa.dma_copy(dst=dn_w[t].slice(dim=0, start=p0, end=p0 + g1 - g0),
+                              src=dsrc.slice(dim=0, start=g0 - k * I, end=g1 - k * I), **dkw)
+                g0 = g1
+        else:
+            r = (k % 2) * I
+            nisa.dma_copy(dst=dn_w[k // 2].slice(dim=0, start=r, end=r + I), src=dsrc, **dkw)
 
     # gate/up: [1, K * 2I] over PSUM banks 0.. (per_bank experts a bank)
     per_bank = n // W
@@ -265,16 +284,24 @@ def batched_experts_t1(hidden, expert_idx, token_idx, gate_up_all, down_all, aff
     nisa.tensor_tensor(dst=act3, data1=act3, data2=aff_b, op=nl.multiply)
 
     # [1, 2I] per expert pair → [2I, 1]: column j of one PSUM tile, then one cast to bf16
-    tp = psum((W, P), 2, "bx_tp")
-    for j in range(P):
-        nisa.nc_transpose(dst=tp.slice(dim=1, start=j, end=j + 1), data=act[0:1, j * W : (j + 1) * W])
-    act_t = sbm.alloc_stack((W, P), dtype=down_all.dtype, name="bx_act_t", buffer=nl.sbuf)
-    nisa.tensor_copy(dst=act_t, src=tp)
+    # stacked activation rows -> columns: tile j holds rows j*TR .. j*TR + rows_t[j] of act (expert-major); all rows
+    # are this token's K experts' and written above, and each matmul reads only its rows_t[j] partitions
+    TR = pmax if stack128 else W
+    tp = psum((TR, NT), 2, "bx_tp")
+    for j in range(NT):
+        nisa.nc_transpose(dst=tp.slice(dim=0, start=0, end=rows_t[j]).slice(dim=1, start=j, end=j + 1), data=act[0:1, j * TR : j * TR + rows_t[j]])
+    act_t = sbm.alloc_stack((TR, NT), dtype=down_all.dtype, name="bx_act_t", buffer=nl.sbuf)
+    if stack128 and rows_t[-1] < TR:
+        for j in range(NT):
+            nisa.tensor_copy(dst=act_t[0 : rows_t[j], j : j + 1], src=tp.slice(dim=0, start=0, end=rows_t[j]).slice(dim=1, start=j, end=j + 1))
+    else:
+        nisa.tensor_copy(dst=act_t, src=tp)
 
-    for j in range(P):
+    for j in range(NT):
         for c in range(len(acc)):
             size = min(n, Hs - c * n)
             nisa.nc_matmul(
-                acc[c][0:1, 0:size], act_t[0:W, j : j + 1], dn_w[j].slice(dim=1, start=c * n, end=c * n + size),
+                acc[c][0:1, 0:size], act_t[0 : rows_t[j], j : j + 1],
+                dn_w[j].slice(dim=0, start=0, end=rows_t[j]).slice(dim=1, start=c * n, end=c * n + size),
                 accumulate=(j > 0),
             )
