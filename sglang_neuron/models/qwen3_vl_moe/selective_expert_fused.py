@@ -54,7 +54,10 @@ from sglang_neuron.models.qwen3_vl_moe.fused_gate_up import (
     noswap_down_accumulate,
     noswap_down_store,
     batched_experts_t1,
+    DOWN_LOAD_SCALAR_ENV,
 )
+from sglang_neuron.models.qwen3_vl_moe.dedupe_experts import DEDUPE_ENV, dedupe_experts_tkg
+from nkilib.core.utils.kernel_helpers import get_nl_act_fn_from_type
 
 # QWEN3_VL_MOE_DOWN_NOSWAP=1: the down projection with the activation stationary, experts summed in PSUM
 DOWN_NOSWAP_ENV = "QWEN3_VL_MOE_DOWN_NOSWAP"
@@ -272,7 +275,35 @@ def _selective_expert_moe_tkg(
     # convert dims.T to 1 to compute output by each token
     dims.T = 1
 
-    for local_token_idx in range(T_per_shard):
+    # QWEN3_VL_MOE_DEDUPE=1 (with the batched experts, T per core >= 2): one list of distinct experts for this core's
+    # tokens, each loaded once (dedupe_experts.py), instead of every token loading its own K
+    dedupe = (
+        os.environ.get(DEDUPE_ENV, "0") == "1"
+        and os.environ.get(BATCHED_ENV, "0") == "1"
+        and os.environ.get(DOWN_NOSWAP_ENV, "0") == "1"
+        and os.environ.get(FUSED_GATE_UP_ENV, "0") == "1"
+        and T_per_shard >= 2
+        and not use_eager
+        and dims.num_shards == 1
+    )
+    print(f"KMM selective trace: dedupe={int(dedupe)} T_per_shard={T_per_shard}", file=sys.stderr, flush=True)
+    if dedupe:
+        kernel_assert(
+            params.expert_params.expert_affinities_scaling_mode == ExpertAffinityScaleMode.POST_SCALE,
+            "dedupe folds the POST_SCALE affinity into the activation",
+        )
+        kernel_assert(dims.hidden_layout.get_h1_dim() == 2, "dedupe reads hidden as [H0, T, H1]")
+        sbm.set_name_prefix("DD_")
+        dedupe_experts_tkg(
+            input_sb, T_offset, T_per_shard, expert_idx, expert_affinities, initial_gate_proj_weights,
+            initial_down_proj_weights, output_temp[0 : dims.H0, 0 : dims.H1_shard, 0:T_per_shard],
+            dims.H0, dims.H1_shard, dims.I, dims.K, dims.E, get_nl_act_fn_from_type(params.activation_fn), sbm,
+            dn_engine=nisa.engine.scalar if os.environ.get(DOWN_LOAD_SCALAR_ENV, "0") == "1" else None,
+            gate_clamp=(params.gate_clamp_lower_limit, params.gate_clamp_upper_limit),
+            up_clamp=(params.up_clamp_lower_limit, params.up_clamp_upper_limit),
+        )
+
+    for local_token_idx in range(0 if dedupe else T_per_shard):
         global_token_idx = local_token_idx + T_offset
         sbm.set_name_prefix(f"T{global_token_idx}_")
         # Load Expert Affinities per Token using utility function
