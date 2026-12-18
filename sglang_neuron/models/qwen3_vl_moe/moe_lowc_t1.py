@@ -1,0 +1,222 @@
+"""Decode MoE block for Qwen3-VL-30B-A3B at ONE token, one TP16 rank, bf16 (QWEN3_VL_MOE_LOWC_T1=1).
+
+Same contract and weights as moe_lowc_bf16 (RMSNorm with gamma, softmax router over E = 128, exactly top-8 with ties to
+the lower id, renormalised, the 8 experts from pack_expert_weights' packed copy; out: the fp32 partial [1, H]), laid
+out for one token. In moe_lowc_bf16's 1-token profile the token-major [1, H] layout runs the norm on one partition
+(~1 us an op), the compaction of picked experts is a chain of ~10 small ops, the four weight DMAs issue one after the
+other on Sync (~0.7 us each), and the cross-core sum moves a [64, 512] fp32 tile. Here:
+
+  1. x is loaded as [16, 128] and transposed once: the feature-major x^T [128, 16]; its sum of squares reduces on all
+     partitions and one PE matmul with a ones matrix broadcasts the total (no transposes of a broadcast row);
+  2. max8 + find_index8 give the 8 expert ids in descending order; core s of nc takes positions s, s + nc, ...;
+  3. per slot one register load and two DMAs: its gate/up rows (issued first, every slot) and its down rows (the 96
+     used partitions only, after every gate/up), alternating the Sync and Scalar queues (QWEN3_VL_LOWC_T1_Q);
+  4. slot k's 16 gate/up matmuls accumulate in PE column tile k % 4 as soon as its rows land; then h = silu(g) * u * aff
+     on all slots at once, one transpose, and two 512-column down matmuls a slot (block-diagonal [96, 2] stationary:
+     both H halves at once), every slot into the same rows of one PSUM bank (block b in column tile b);
+  5. LNC2: the 34 used rows of that bank go to the other core in one sendrecv; each core adds and stores its H half.
+"""
+
+import os
+
+import nki
+import nki.isa as nisa
+import nki.language as nl
+
+from nkilib.core.utils.kernel_assert import kernel_assert
+from nkilib.core.utils.kernel_helpers import get_verified_program_sharding_info
+
+P = 128
+TOPK = 8
+CW = 32
+OCH = 512
+# weight DMA queue of slot k: QWEN3_VL_LOWC_T1_Q[k % len] (s = Sync, a = Scalar, p = GpSimd software DGE)
+_Q = os.environ.get("QWEN3_VL_LOWC_T1_Q", "sa")
+# QWEN3_VL_LOWC_T1_SPLIT=0: one DMA a slot (the whole packed row set, as moe_lowc_bf16) instead of gate/up then down
+SPLIT = os.environ.get("QWEN3_VL_LOWC_T1_SPLIT", "1") == "1"
+# QWEN3_VL_LOWC_T1_GPX=1: the cross-core exchange as two 256-column sendrecvs on the GpSimd DMA (SBUF to SBUF)
+GPX = os.environ.get("QWEN3_VL_LOWC_T1_GPX", "0") == "1"
+
+
+def _wdma(dst, src, q):
+    if q == "p":
+        nisa.dma_copy(dst=dst, src=src, dge_mode=nisa.dge_mode.swdge, oob_mode=nisa.oob_mode.skip)
+    else:
+        eng = nisa.engine.sync if q == "s" else nisa.engine.scalar
+        nisa.dma_copy(dst=dst, src=src, dge_mode=nisa.dge_mode.hwdge, engine=eng, oob_mode=nisa.oob_mode.skip)
+
+
+@nki.jit
+def moe_lowc_t1(x, gamma, router_w, w_all, eps=1e-6):
+    """x [1, H] bf16 (pre-norm), gamma [1, H], router_w [H, E] bf16, w_all [E, 128, H / 128 * 2I + H / 2] bf16
+    (pack_expert_weights). Returns the fp32 partial [1, H]."""
+    T, H = x.shape
+    E = router_w.shape[1]
+    H1 = H // P
+    GU = w_all.shape[2] - H // 2
+    W = GU // H1
+    I = W // 2
+    WC = GU + H // 2
+    kernel_assert(T == 1 and E == P and H == 4 * OCH and W <= P and GU == H1 * W, "need T == 1, E == 128, H == 2048")
+    _, nc, s = get_verified_program_sharding_info("moe_lowc_t1", (0, 1))
+    NSL = TOPK // nc  # slots of this core
+    NJ = -(-NSL // 4)  # slot columns per PE column tile
+
+    # loads: x and gamma as [16, 128] rows (h = h1 * 128 + p after the transpose), the router weights
+    x16 = nl.ndarray((H1, P), dtype=x.dtype, buffer=nl.sbuf)
+    nisa.dma_copy(dst=x16, src=x.reshape((H1, P)), dge_mode=nisa.dge_mode.hwdge, engine=nisa.engine.sync)
+    g16 = nl.ndarray((H1, P), dtype=gamma.dtype, buffer=nl.sbuf)
+    nisa.dma_copy(dst=g16, src=gamma.reshape((H1, P)), dge_mode=nisa.dge_mode.hwdge, engine=nisa.engine.scalar)
+    rw = nl.ndarray((P, H1, E), dtype=router_w.dtype, buffer=nl.sbuf)  # rw[p, h1] = router_w[h1 * 128 + p]
+    nisa.dma_copy(dst=rw, src=router_w.ap(pattern=[[E, P], [P * E, H1], [1, E]], offset=0),
+                  dge_mode=nisa.dge_mode.hwdge, engine=nisa.engine.sync)
+
+    # constants (no inputs)
+    ones = nl.ndarray((P, P), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.memset(ones, 1.0, engine=nisa.engine.gpsimd)
+    i_e = nl.ndarray((1, E), dtype=nl.int32, buffer=nl.sbuf)
+    nisa.iota(i_e, pattern=[[1, E]], offset=0, channel_multiplier=0)
+    nud = nl.ndarray((1, E), dtype=nl.bfloat16, buffer=nl.sbuf)  # -e * 2^-22: ties go to the lower id
+    nisa.tensor_scalar(dst=nud, data=i_e, op0=nl.multiply, operand0=-(2.0**-22), engine=nisa.engine.gpsimd)
+    one1 = nl.ndarray((1, 1), dtype=nl.bfloat16, buffer=nl.sbuf)
+    nisa.memset(one1, 1.0, engine=nisa.engine.gpsimd)
+    onef = nl.ndarray((1, 1), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.memset(onef, 1.0, engine=nisa.engine.gpsimd)
+    # slot affinity rows: arow[a][0, j, 32c + a] = slot 4j + c's affinity, zero elsewhere
+    arow = [nl.ndarray((1, NJ, P), dtype=nl.float32, buffer=nl.sbuf) for _ in range(2)]
+    for a in range(2):
+        nisa.memset(arow[a], 0.0, engine=nisa.engine.gpsimd)
+    acc = nl.ndarray((P, OCH), dtype=nl.float32, buffer=nl.psum)
+    nisa.memset(acc, 0.0, engine=nisa.engine.vector)
+
+    # norm: x^T [128, 16] (exact bf16 transpose), sum of squares per partition, total broadcast by the PE
+    tpx = nl.ndarray((P, H1), dtype=x.dtype, buffer=nl.psum)
+    nisa.nc_transpose(dst=tpx, data=x16)
+    tpg = nl.ndarray((P, H1), dtype=gamma.dtype, buffer=nl.psum)
+    nisa.nc_transpose(dst=tpg, data=g16)
+    xs = nl.ndarray((P, H1), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=xs, src=tpx, engine=nisa.engine.vector)
+    gT = nl.ndarray((P, H1), dtype=gamma.dtype, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=gT, src=tpg, engine=nisa.engine.gpsimd)
+    sq = nl.ndarray((P, H1), dtype=nl.float32, buffer=nl.sbuf)
+    ss = nl.ndarray((P, 1), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.scalar_tensor_tensor(dst=sq, data=xs, op0=nl.multiply, operand0=1.0, op1=nl.multiply, operand1=xs,
+                              reduce_op=nl.add, reduce_res=ss)
+    ps_t = nl.ndarray((P, 1), dtype=nl.float32, buffer=nl.psum)
+    nisa.nc_matmul(ps_t, ones, ss)
+    rstd = nl.ndarray((P, 1), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_scalar(dst=rstd, data=ps_t, op0=nl.multiply, operand0=1.0 / H, op1=nl.add, operand1=float(eps))
+    nisa.activation(dst=rstd, op=nl.rsqrt, data=rstd)
+    # bf16((x * rstd) * gamma), the token twice (the two columns of the block-diagonal down stationary)
+    xn = nl.ndarray((P, H1, 2), dtype=nl.bfloat16, buffer=nl.sbuf)
+    nisa.scalar_tensor_tensor(dst=xn, data=xs.ap(pattern=[[H1, P], [1, H1], [0, 2]], offset=0), op0=nl.multiply,
+                              operand0=rstd, op1=nl.multiply,
+                              operand1=gT.ap(pattern=[[H1, P], [1, H1], [0, 2]], offset=0))
+
+    # router logits (+ the tie nudge), top-8 values and ids
+    ps_lg = nl.ndarray((1, E), dtype=nl.float32, buffer=nl.psum)
+    nisa.nc_matmul(ps_lg, one1, nud, accumulate=False)
+    for h1 in range(H1):
+        nisa.nc_matmul(ps_lg, xn[:, h1, 0:1], rw[:, h1, :], accumulate=True)
+    lg = nl.ndarray((1, E), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=lg, src=ps_lg, engine=nisa.engine.vector)
+    top8 = nl.ndarray((1, 8), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.max8(dst=top8, src=lg)
+    idx8 = nl.ndarray((1, 8), dtype=nl.uint32, buffer=nl.sbuf)
+    nisa.nc_find_index8(dst=idx8, data=lg, vals=top8)
+
+    # weight DMAs: slot k = position s + nc * k; gate/up rows of every slot first, then the down rows
+    wgu = nl.ndarray((P, NSL, GU if SPLIT else WC), dtype=w_all.dtype, buffer=nl.sbuf)
+    wdn = nl.ndarray((W, NSL, H // 2), dtype=w_all.dtype, buffer=nl.sbuf) if SPLIT else None
+    regs = []
+    for k in range(NSL):
+        r = nisa.register_alloc()
+        nisa.register_load(r, idx8[0:1, s + nc * k : s + nc * k + 1])
+        regs.append(r)
+        src = w_all.select(dim=0, index=r)
+        _wdma(wgu[:, k, :], src[:, 0:GU] if SPLIT else src, _Q[k % len(_Q)])
+    if SPLIT:
+        for k in range(NSL):
+            _wdma(wdn[:, k, :], w_all.select(dim=0, index=regs[k])[0:W, GU:WC], _Q[(k + 1) % len(_Q)])
+
+    def dn(k, b):
+        if SPLIT:
+            return wdn[:, k, b * OCH : (b + 1) * OCH]
+        return wgu[0:W, k, GU + b * OCH : GU + (b + 1) * OCH]
+
+    # affinities: exp(top8 - max) renormalised, slot k's on rows 32 (k % 4) + a of column block k // 4
+    nmx = nl.ndarray((1, 1), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_scalar(dst=nmx, data=top8[:, 0:1], op0=nl.multiply, operand0=-1.0)
+    ex = nl.ndarray((1, 8), dtype=nl.float32, buffer=nl.sbuf)
+    ksum = nl.ndarray((1, 1), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.activation_reduce(dst=ex, op=nl.exp, data=top8, bias=nmx, reduce_op=nl.add, reduce_res=ksum)
+    rk = nl.ndarray((1, 1), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.reciprocal(dst=rk, data=ksum)
+    aff = nl.ndarray((1, 8), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_scalar(dst=aff, data=ex, op0=nl.multiply, operand0=rk)
+    for a in range(2):
+        for j in range(NJ):
+            nk = min(4, NSL - 4 * j)
+            nisa.tensor_copy(dst=arow[a].ap(pattern=[[NJ * P, 1], [CW, nk]], offset=j * P + a),
+                             src=aff.ap(pattern=[[8, 1], [nc, nk]], offset=s + nc * 4 * j))
+    ps_a = nl.ndarray((P, NJ, 2), dtype=nl.float32, buffer=nl.psum)
+    for a in range(2):
+        for j in range(NJ):
+            nisa.nc_matmul(ps_a[:, j, a : a + 1], arow[a][:, j, :], onef)
+    affs = nl.ndarray((P, NJ, 2), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=affs, src=ps_a, engine=nisa.engine.vector)
+
+    # gate/up: slot k in column tile k % 4, columns (k // 4) * W; each slot's 16 matmuls together (it lands whole)
+    ps_g = nl.ndarray((P, NJ * W), dtype=nl.float32, buffer=nl.psum)
+    for k in range(NSL):
+        c, j = k % 4, k // 4
+        for h1 in range(H1):
+            nisa.nc_matmul(ps_g[CW * c : CW * c + 2, j * W : (j + 1) * W], xn[:, h1, :], wgu[:, k, h1 * W : (h1 + 1) * W],
+                           tile_position=(0, CW * c), tile_size=(P, CW), accumulate=(h1 > 0))
+    # h2[32c + a, j, a * I : (a + 1) * I] = silu(g) * u * aff (rows 32c and 32c + 1 hold the token), else 0
+    sg = nl.ndarray((P, NJ, I), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.activation(dst=sg, op=nl.silu, data=ps_g.ap(pattern=[[NJ * W, P], [W, NJ], [1, I]], offset=0))
+    nisa.tensor_tensor(dst=sg, data1=sg, data2=ps_g.ap(pattern=[[NJ * W, P], [W, NJ], [1, I]], offset=I),
+                       op=nl.multiply)
+    h2 = nl.ndarray((P, NJ, W), dtype=nl.bfloat16, buffer=nl.sbuf)
+    nisa.tensor_tensor(dst=h2.ap(pattern=[[NJ * W, P], [W, NJ], [I, 2], [1, I]], offset=0),
+                       data1=sg.ap(pattern=[[NJ * I, P], [I, NJ], [0, 2], [1, I]], offset=0),
+                       data2=affs.ap(pattern=[[2 * NJ, P], [2, NJ], [1, 2], [0, I]], offset=0), op=nl.multiply)
+    pt = nl.ndarray((W, NJ, P), dtype=nl.bfloat16, buffer=nl.psum)
+    for j in range(NJ):
+        nisa.nc_transpose(dst=pt[:, j, :], data=h2[:, j, :])
+    hT = nl.ndarray((W, NJ, P), dtype=nl.bfloat16, buffer=nl.sbuf)  # hT[r, j, 32c + a]
+    nisa.tensor_copy(dst=hT, src=pt)
+    # down: block b of both H halves in column tile b, rows 32b + a (a = the H half), every slot accumulating
+    for k in range(NSL):
+        c, j = k % 4, k // 4
+        for b in range(2):
+            nisa.nc_matmul(acc[CW * b : CW * b + 2], hT[:, j, CW * c : CW * c + 2], dn(k, b),
+                           tile_position=(0, CW * b), tile_size=(P, CW), accumulate=True)
+
+    out = nl.ndarray((T, H), dtype=nl.float32, buffer=nl.shared_hbm)
+    R = CW + 2  # rows 0, 1 (block 0) and 32, 33 (block 1)
+    accs = nl.ndarray((R, OCH), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=accs, src=acc[0:R], engine=nisa.engine.vector)
+
+    def store(a):
+        for b in range(2):
+            nisa.dma_copy(dst=out[:, (2 * a + b) * OCH : (2 * a + b + 1) * OCH],
+                          src=accs[CW * b + a : CW * b + a + 1], dge_mode=nisa.dge_mode.hwdge,
+                          engine=nisa.engine.sync)
+
+    if nc == 1:
+        store(0)
+        store(1)
+        return out
+    recv = nl.ndarray((R, OCH), dtype=nl.float32, buffer=nl.sbuf)
+    if GPX:
+        for hh in range(2):
+            nisa.sendrecv(src=accs[:, hh * 256 : (hh + 1) * 256], dst=recv[:, hh * 256 : (hh + 1) * 256],
+                          send_to_rank=1 - s, recv_from_rank=1 - s, pipe_id=hh,
+                          dma_engine=nisa.dma_engine.gpsimd_dma)
+    else:
+        nisa.sendrecv(src=accs, dst=recv, send_to_rank=1 - s, recv_from_rank=1 - s, pipe_id=0)
+    nisa.tensor_tensor(dst=accs, data1=accs, data2=recv, op=nl.add)
+    store(s)
+    return out
