@@ -97,7 +97,7 @@ def moe_lowc_t1(x, gamma, router_w, w_all, eps=1e-6):
     xs = nl.ndarray((P, H1), dtype=nl.float32, buffer=nl.sbuf)
     nisa.tensor_copy(dst=xs, src=tpx, engine=nisa.engine.vector)
     gT = nl.ndarray((P, H1), dtype=gamma.dtype, buffer=nl.sbuf)
-    nisa.tensor_copy(dst=gT, src=tpg, engine=nisa.engine.gpsimd)
+    nisa.tensor_copy(dst=gT, src=tpg, engine=nisa.engine.scalar)
     sq = nl.ndarray((P, H1), dtype=nl.float32, buffer=nl.sbuf)
     ss = nl.ndarray((P, 1), dtype=nl.float32, buffer=nl.sbuf)
     nisa.scalar_tensor_tensor(dst=sq, data=xs, op0=nl.multiply, operand0=1.0, op1=nl.multiply, operand1=xs,
