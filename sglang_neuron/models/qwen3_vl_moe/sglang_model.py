@@ -136,12 +136,17 @@ FP8_EXPERTS_ENV = "QWEN3_VL_MOE_FP8_EXPERTS"
 FP8_MAX = 448.0
 
 
-def quantize_experts_fp8(gate_up: torch.Tensor, down: torch.Tensor):
-    """gate_up [E, H, 2, I], down [E, I, H] (bf16) -> fp8 gate_up, fp8 down, (gate/up scale, down scale) floats."""
+def quantize_experts_fp8(gate_up: torch.Tensor, down: torch.Tensor, group=None):
+    """gate_up [E, H, 2, I], down [E, I, H] (bf16) -> fp8 gate_up, fp8 down, (gate/up scale, down scale) floats.
+    group: a CPU process group whose ranks hold the other shards; the scales are its max, so every rank traces the
+    same constants (the SPMD check refuses ranks that compile different programs)."""
+    amax = torch.tensor([float(gate_up.float().abs().amax()), float(down.float().abs().amax())], dtype=torch.float64)
+    if group is not None:
+        torch.distributed.all_reduce(amax, op=torch.distributed.ReduceOp.MAX, group=group)
     out = []
-    for w in (gate_up, down):
+    for w, a in zip((gate_up, down), amax.tolist()):
         w = w.float()
-        scale = max(float(w.abs().amax()), 1e-12) / FP8_MAX
+        scale = max(a, 1e-12) / FP8_MAX
         out.append(((w / scale).clamp(-FP8_MAX, FP8_MAX).to(torch.float8_e4m3fn), scale))
     (q_gu, s_gu), (q_dn, s_dn) = out
     return q_gu, q_dn, (s_gu, s_dn)
@@ -154,7 +159,8 @@ class FusedBlockMoE(FusedExpertsMoE):
 
     def quantize_fp8(self, device):
         q_gu, q_dn, scales = quantize_experts_fp8(self.gate_up_weight.detach().to("cpu"),
-                                                  self.down_weight.detach().to("cpu"))
+                                                  self.down_weight.detach().to("cpu"),
+                                                  group=self.attn_tp_group.cpu_group)
         self.register_buffer("gate_up_fp8", q_gu.to(device), persistent=False)
         self.register_buffer("down_fp8", q_dn.to(device), persistent=False)
         self.fp8_scales = scales
