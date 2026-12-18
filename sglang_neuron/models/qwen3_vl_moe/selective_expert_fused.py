@@ -270,6 +270,7 @@ def _selective_expert_moe_tkg(
         memory_safe_degree = 2 if dims.H * dims.I < 3072 * 1024 else 1
 
     # convert dims.T to 1 to compute output by each token
+    dims.T_graph = T  # the graph's token count, for choices that depend on the decode batch (gate/up column tiles)
     dims.T = 1
 
     for local_token_idx in range(T_per_shard):

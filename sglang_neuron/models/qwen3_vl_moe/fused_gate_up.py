@@ -217,7 +217,7 @@ def batched_experts_t1(hidden, expert_idx, token_idx, gate_up_all, down_all, aff
     spread = os.environ.get(LOAD_SPREAD_ENV, "0") == "1"
     sw_kw = {"dge_mode": nisa.dge_mode.swdge}  # software DGE runs on GpSimd; engine= is hwdge-only
     on_sw = [k for k in range(K) if spread and k % 3 == 2]
-    print(f"KMM batched trace: gu_coltile={int(os.environ.get(GU_COLTILE_ENV, '0') == '1' and dims.T >= int(os.environ.get(GU_COLTILE_MIN_T_ENV, '16')))} T={dims.T} down_load_scalar={int(bool(dn_kw))} load_spread={int(spread)} gpsimd experts={on_sw}",
+    print(f"KMM batched trace: gu_coltile={int(os.environ.get(GU_COLTILE_ENV, '0') == '1' and getattr(dims, 'T_graph', dims.T) >= int(os.environ.get(GU_COLTILE_MIN_T_ENV, '16')))} T={getattr(dims, 'T_graph', dims.T)} down_load_scalar={int(bool(dn_kw))} load_spread={int(spread)} gpsimd experts={on_sw}",
           file=sys.stderr, flush=True)
     gu_w, dn_w = [], []
     for j in range(P):
@@ -238,7 +238,7 @@ def batched_experts_t1(hidden, expert_idx, token_idx, gate_up_all, down_all, aff
     # gate/up: [1, K * 2I] over PSUM banks 0.. (per_bank experts a bank)
     per_bank = n // W
     nb = (K + per_bank - 1) // per_bank
-    coltile = os.environ.get(GU_COLTILE_ENV, "0") == "1" and dims.T >= int(os.environ.get(GU_COLTILE_MIN_T_ENV, "16"))
+    coltile = os.environ.get(GU_COLTILE_ENV, "0") == "1" and getattr(dims, "T_graph", dims.T) >= int(os.environ.get(GU_COLTILE_MIN_T_ENV, "16"))
     NG = 4  # column tiles of 32
     if coltile:
         kernel_assert(((K + NG - 1) // NG) * W <= n, "column-tiled gate/up keeps a tile's experts in one PSUM bank")
