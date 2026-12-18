@@ -191,9 +191,13 @@ def noswap_down_row_store(acc, output, token_idx, dims, sbm):
     Hs, n = dims.H_per_shard, dims._psum_fmax
     off = dims.H1_offset * dims.H0
     row = sbm.alloc_stack((1, Hs), dtype=output.dtype, name="fdn_row", buffer=nl.sbuf)
+    # QWEN3_VL_MOE_DOWN_ROWSTORE_ENGINES: the engines that take turns on the PSUM chunks (v = Vector, s = Scalar)
+    engs = {"v": nisa.vector_engine, "s": nisa.scalar_engine}
+    order = [engs[e] for e in os.environ.get("QWEN3_VL_MOE_DOWN_ROWSTORE_ENGINES", "v")]
     for c in range(len(acc)):
         size = min(n, Hs - c * n)
-        nisa.tensor_copy(dst=row.slice(dim=1, start=c * n, end=c * n + size), src=acc[c][0:1, 0:size])
+        nisa.tensor_copy(dst=row.slice(dim=1, start=c * n, end=c * n + size), src=acc[c][0:1, 0:size],
+                         engine=order[(c + token_idx) % len(order)])
     nisa.dma_copy(dst=output[nl.ds(token_idx, 1), nl.ds(off, Hs)], src=row[0:1, 0:Hs])
 
 
