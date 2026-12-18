@@ -40,9 +40,57 @@ BLOCK_SIZE = 128
 VALIDATED_SHAPES = ((768, 8192), (1536, 2048))
 
 
+class _NisaCteHwdge:
+    """QWEN3_VL_MOE_CTE_HWDGE=1: moe_cte's (bwmm_shard_on_block's) DMAs that name no DGE mode go out on the hardware
+    DGE. Their default is the software DGE, whose descriptors GpSimd writes: in a 544-token prefill GpSimd spends
+    ~29 ms of the ~106 ms kernel issuing the per-block expert weight loads (bwmm_shard_on_block.py:1441)."""
+
+    def __init__(self, nisa):
+        self._nisa, self.calls = nisa, 0
+
+    def __getattr__(self, name):
+        return getattr(self._nisa, name)
+
+    def dma_copy(self, *args, **kwargs):
+        if kwargs.get("dge_mode") is None:
+            kwargs["dge_mode"] = self._nisa.dge_mode.hwdge
+            self.calls += 1
+        return self._nisa.dma_copy(*args, **kwargs)
+
+
+def _cte_hwdge():
+    import contextlib
+    import importlib
+    import os
+    import sys
+
+    if os.environ.get("QWEN3_VL_MOE_CTE_HWDGE", "0") != "1":
+        return contextlib.nullcontext()
+
+    @contextlib.contextmanager
+    def ctx():
+        mod = importlib.import_module("nkilib.core.moe.moe_cte.bwmm_shard_on_block")
+        orig = mod.nisa
+        mod.nisa = proxy = _NisaCteHwdge(orig)
+        try:
+            yield
+        finally:
+            mod.nisa = orig
+            print(f"KMM moe_cte hwdge traced: {proxy.calls} dma_copy -> hwdge", file=sys.stderr, flush=True)
+
+    return ctx()
+
+
 @nki.jit(mode="trace")
 def _moe_cte_bf16(hidden_states, expert_affinities_masked, gate_up_proj_weight, down_proj_weight,
                   token_position_to_id, block_to_expert):
+    with _cte_hwdge():
+        return _moe_cte_bf16_call(hidden_states, expert_affinities_masked, gate_up_proj_weight, down_proj_weight,
+                                  token_position_to_id, block_to_expert)
+
+
+def _moe_cte_bf16_call(hidden_states, expert_affinities_masked, gate_up_proj_weight, down_proj_weight,
+                       token_position_to_id, block_to_expert):
     return _nki_moe_cte(
         hidden_states=hidden_states,
         expert_affinities_masked=expert_affinities_masked,
