@@ -116,8 +116,8 @@ def norm_dma_load():
 
 
 def norm_rsqrt_engine() -> str:
-    """QWEN3_VL_MOE_NORM_RSQRT_ENGINE=v|g: the fused input norms (nkilib rmsnorm_tkg, in attention_block_tkg and
-    moe_block_tkg) take 1/sqrt(mean(x^2) + eps) as an ALU op on Vector (v) or GpSimd (g) instead of a Scalar
+    """QWEN3_VL_MOE_NORM_RSQRT_ENGINE=g|p: the fused input norms (nkilib rmsnorm_tkg, in attention_block_tkg and
+    moe_block_tkg) take 1/sqrt(mean(x^2) + eps) as an ALU op: rsqrt on GpSimd (g; Vector rejects rsqrt) or x ** -0.5 on Vector (p) instead of a Scalar
     activation. The Scalar rsqrt needs its own activation table, so each of the 2 norms a layer reloads a table
     (96 ACT_TABLE_LOADs a step at 48 layers) and the next silu/exp reloads again. Empty: off."""
     return os.environ.get("QWEN3_VL_MOE_NORM_RSQRT_ENGINE", "")
@@ -140,8 +140,10 @@ class _NisaRsqrt:
             nisa.tensor_scalar(dst=dst, data=data, op0=nl.multiply, operand0=float(scale))
         else:
             nisa.tensor_scalar(dst=dst, data=data, op0=nl.multiply, operand0=float(scale), op1=nl.add, operand1=bias)
-        eng = nisa.engine.gpsimd if self._engine == "g" else nisa.engine.vector
-        nisa.tensor_scalar(dst=dst, data=dst, op0=nl.rsqrt, operand0=0.0, engine=eng)
+        if self._engine == "p":  # Vector has no rsqrt ALU op: x ** -0.5
+            nisa.tensor_scalar(dst=dst, data=dst, op0=nl.power, operand0=-0.5, engine=nisa.engine.vector)
+        else:  # tensor_scalar rsqrt runs only on GpSimd
+            nisa.tensor_scalar(dst=dst, data=dst, op0=nl.rsqrt, operand0=0.0, engine=nisa.engine.gpsimd)
 
 
 @contextlib.contextmanager
