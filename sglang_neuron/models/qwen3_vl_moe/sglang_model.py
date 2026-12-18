@@ -133,6 +133,7 @@ class _NormedInput(nn.Module):
 # and one for down (the kernel takes them as constants: no scale loads). Changes the model's numbers; the bf16 weights
 # stay for the prefill graph.
 FP8_EXPERTS_ENV = "QWEN3_VL_MOE_FP8_EXPERTS"
+FP8_MIN_T_ENV = "QWEN3_VL_MOE_FP8_MIN_T"
 FP8_MAX = 448.0
 
 
@@ -169,7 +170,8 @@ class FusedBlockMoE(FusedExpertsMoE):
         from sglang_neuron.models.qwen3_vl_moe import selective
         from sglang_neuron.parallel import collectives as neuron_collectives
 
-        fp8 = getattr(self, "fp8_scales", None) is not None
+        # QWEN3_VL_MOE_FP8_MIN_T: decode graphs with fewer rows keep the bf16 experts (fp8 loses at 1 row)
+        fp8 = getattr(self, "fp8_scales", None) is not None and x.shape[0] >= int(os.environ.get(FP8_MIN_T_ENV, "1"))
         out = selective.fused_moe_block(x, gamma=self.norm.weight, eps=self.norm.eps, router_weight_t=self.router_weight,
                                         gate_up=self.gate_up_fp8 if fp8 else self.gate_up_weight,
                                         down=self.down_fp8 if fp8 else self.down_weight, top_k=self.top_k,
