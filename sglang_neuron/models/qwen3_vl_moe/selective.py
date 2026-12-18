@@ -44,7 +44,7 @@ def selective_moe_experts(hidden: Tensor, *, gate_up: Tensor, down: Tensor, affi
 
 @nki.jit
 def _moe_block_tkg_selective(inp, gamma, router_weights, expert_gate_up_weights, expert_down_weights, eps, top_k,
-                             norm_topk_prob, fp8_scales=None):
+                             norm_topk_prob, fp8_gu_scale=None, fp8_dn_scale=None):
     from nkilib.core.moe_block.moe_block_tkg import moe_block_tkg
     from nkilib.core.utils.common_types import RouterActFnType
     import contextlib
@@ -67,7 +67,8 @@ def _moe_block_tkg_selective(inp, gamma, router_weights, expert_gate_up_weights,
     norm_dma = attn_hwdge.norm_dma_load() if attn_hwdge.norm_dma_enabled() else contextlib.nullcontext()
     from sglang_neuron.models.qwen3_vl_moe import fused_gate_up as _fgu
 
-    _fgu.FP8_SCALES = fp8_scales  # read by batched_experts_t1 while this kernel traces
+    # read by batched_experts_t1 while this kernel traces
+    _fgu.FP8_SCALES = None if fp8_gu_scale is None else (fp8_gu_scale, fp8_dn_scale)
     with patch, norm_dma:
         return moe_block_tkg(
             inp=inp, gamma=gamma, router_weights=router_weights,
@@ -91,7 +92,7 @@ def _gamma(gamma: Tensor) -> Tensor:
 
 
 def fused_moe_block(x: Tensor, *, gamma: Tensor, eps: float, router_weight_t: Tensor, gate_up: Tensor, down: Tensor,
-                    top_k: int, norm_topk_prob: bool, fp8_scales: Tensor = None) -> Tensor:
+                    top_k: int, norm_topk_prob: bool, fp8_scales: tuple = None) -> Tensor:
     """One decode layer's MoE in one kernel (nkilib moe_block_tkg, as vLLM Neuron's Qwen3-MoE calls it): the
     post-attention RMSNorm of x [T, H] with gamma [H], the softmax top-k router (renormalized), and only the routed
     experts; [T, H] before the TP all-reduce. On a CPU: the same math in torch."""
@@ -107,7 +108,7 @@ def fused_moe_block(x: Tensor, *, gamma: Tensor, eps: float, router_weight_t: Te
     out = wrap_nki(_moe_block_tkg_selective)[get_logical_nc_config()](
         inp=x.unsqueeze(0), gamma=_gamma(gamma), router_weights=router_weight_t,
         expert_gate_up_weights=gate_up, expert_down_weights=down, eps=eps, top_k=top_k, norm_topk_prob=norm_topk_prob,
-        **({"fp8_scales": fp8_scales} if fp8_scales is not None else {}))
+        **({"fp8_gu_scale": float(fp8_scales[0]), "fp8_dn_scale": float(fp8_scales[1])} if fp8_scales is not None else {}))
     if isinstance(out, (tuple, list)):
         out = out[0]
     return out.reshape(x.shape)

@@ -129,24 +129,22 @@ class _NormedInput(nn.Module):
         return x
 
 
-# opt-in, decode only: the routed experts read fp8 (e4m3fn) copies of their weights. gate/up: one scale per output
-# column; down: one scale per input row, folded into the up scale (the activation reaches down already row-scaled).
-# Changes the model's numbers; the bf16 weights stay for the prefill graph.
+# opt-in, decode only: the routed experts read fp8 (e4m3fn) copies of their weights, one scale per layer for gate/up
+# and one for down (the kernel takes them as constants: no scale loads). Changes the model's numbers; the bf16 weights
+# stay for the prefill graph.
 FP8_EXPERTS_ENV = "QWEN3_VL_MOE_FP8_EXPERTS"
 FP8_MAX = 448.0
 
 
 def quantize_experts_fp8(gate_up: torch.Tensor, down: torch.Tensor):
-    """gate_up [E, H, 2, I], down [E, I, H] (bf16) -> fp8 gate_up, fp8 down, scales [E, 2 * I] fp32 laid out as the
-    kernel's [K, 2, I] gate/up row: gate column scales, then up column scale * down row scale."""
-    gu = gate_up.float()
-    s_gu = gu.abs().amax(dim=1).clamp_min(1e-12) / FP8_MAX  # [E, 2, I]
-    q_gu = (gu / s_gu.unsqueeze(1)).clamp(-FP8_MAX, FP8_MAX).to(torch.float8_e4m3fn)
-    dn = down.float()
-    s_dn = dn.abs().amax(dim=2).clamp_min(1e-12) / FP8_MAX  # [E, I]
-    q_dn = (dn / s_dn.unsqueeze(2)).clamp(-FP8_MAX, FP8_MAX).to(torch.float8_e4m3fn)
-    scales = torch.stack([s_gu[:, 0], s_gu[:, 1] * s_dn], dim=1).reshape(gu.shape[0], -1).contiguous()
-    return q_gu, q_dn, scales
+    """gate_up [E, H, 2, I], down [E, I, H] (bf16) -> fp8 gate_up, fp8 down, (gate/up scale, down scale) floats."""
+    out = []
+    for w in (gate_up, down):
+        w = w.float()
+        scale = max(float(w.abs().amax()), 1e-12) / FP8_MAX
+        out.append(((w / scale).clamp(-FP8_MAX, FP8_MAX).to(torch.float8_e4m3fn), scale))
+    (q_gu, s_gu), (q_dn, s_dn) = out
+    return q_gu, q_dn, (s_gu, s_dn)
 
 
 class FusedBlockMoE(FusedExpertsMoE):
@@ -159,7 +157,7 @@ class FusedBlockMoE(FusedExpertsMoE):
                                                   self.down_weight.detach().to("cpu"))
         self.register_buffer("gate_up_fp8", q_gu.to(device), persistent=False)
         self.register_buffer("down_fp8", q_dn.to(device), persistent=False)
-        self.register_buffer("fp8_scales", scales.to(device), persistent=False)
+        self.fp8_scales = scales
 
     def forward(self, x, real=None):
         from sglang_neuron.models.qwen3_vl_moe import selective

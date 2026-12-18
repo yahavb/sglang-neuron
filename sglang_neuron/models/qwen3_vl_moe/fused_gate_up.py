@@ -30,7 +30,7 @@ GU_COLTILE_ENV = "QWEN3_VL_MOE_GU_COLTILE"
 # the column tiles only pay off in serving at the 16-row decode graph (12.55 vs 12.84 ms a step); at 8 rows and 1 they
 # cost a little (8.98 vs 8.92, 4.51 vs 4.44 ms), so they run only when the graph has at least this many tokens
 GU_COLTILE_MIN_T_ENV = "QWEN3_VL_MOE_GU_COLTILE_MIN_T"
-# fp8 experts (QWEN3_VL_MOE_FP8_EXPERTS): the [E, 2I] fp32 scales of the kernel being traced (selective.py sets it)
+# fp8 experts (QWEN3_VL_MOE_FP8_EXPERTS): (gate/up scale, down scale) of the layer being traced (selective.py sets it)
 FP8_SCALES = None
 FP8_ACT_MAX = 448.0
 
@@ -263,20 +263,11 @@ def batched_experts_t1(hidden, expert_idx, token_idx, gate_up_all, down_all, aff
             **(sw_kw if sw else dict(dge_mode=nisa.dge_mode.hwdge, **({} if k % dn_sync_every == dn_sync_every - 1 else dn_kw))),
         )
 
-    if scales is not None:
-        # fp8: each expert's [2I] scales (gate columns, up columns * down rows) into one [1, K * 2I] row
-        sc = sbm.alloc_stack((1, K * W), dtype=scales.dtype, name="bx_fp8_sc", buffer=nl.sbuf, align=4)
-        sc3 = scales.reshape((scales.shape[0], 1, W))
-        for k in range(K):
-            off_k = expert_idx.ap(pattern=[[K, 1], [1, 1]], offset=token_idx * K + k)
-            nisa.dma_copy(dst=sc[0:1, k * W : (k + 1) * W], src=sc3.select(dim=0, index=off_k),
-                          dge_mode=nisa.dge_mode.hwdge)
-
     def gu_out(dst_lo, dst_hi, src):
         if scales is None:
             nisa.tensor_copy(dst=gu[0:1, dst_lo:dst_hi], src=src)
         else:
-            nisa.tensor_tensor(dst=gu[0:1, dst_lo:dst_hi], data1=src, data2=sc[0:1, dst_lo:dst_hi], op=nl.multiply)
+            nisa.tensor_scalar(dst=gu[0:1, dst_lo:dst_hi], data=src, op0=nl.multiply, operand0=scales[0])
 
     # gate/up: [1, K * 2I] over PSUM banks 0.. (per_bank experts a bank)
     per_bank = n // W
@@ -343,6 +334,11 @@ def batched_experts_t1(hidden, expert_idx, token_idx, gate_up_all, down_all, aff
     act3 = act.reshape_dim(dim=1, shape=(K, I))
     nisa.tensor_tensor(dst=act3, data1=gate_v, data2=up_v, op=nl.multiply)
     # routing weight: row 0 of the [pmax, K] affinity tile, broadcast over I (stride 0)
+    if scales is not None:
+        # fp8: the down weights' scale rides on the routing weights
+        aff_s = sbm.alloc_stack((1, K), dtype=affinity.dtype, name="bx_aff_s", buffer=nl.sbuf)
+        nisa.tensor_scalar(dst=aff_s, data=affinity[0:1, 0:K], op0=nl.multiply, operand0=scales[1])
+        affinity = aff_s
     aff_b = affinity.ap(pattern=[[K, 1], [1, K], [0, I]], offset=0)
     nisa.tensor_tensor(dst=act3, data1=act3, data2=aff_b, op=nl.multiply)
 
