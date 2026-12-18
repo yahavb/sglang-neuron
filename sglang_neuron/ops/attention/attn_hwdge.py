@@ -115,6 +115,40 @@ def norm_dma_load():
               flush=True)
 
 
+def v_nobatch_enabled() -> bool:
+    """QWEN3_VL_MOE_ATTN_V_NOBATCH=1: attention_tkg's V cache loads one DMA per fold instead of fold-batched DMAs.
+    Batching makes the kernel rearrange the block-index table through HBM on every layer
+    (_rearrange_indices_for_batched_dma: an SBUF -> HBM copy, then an HBM -> SBUF dma_transpose), a serial chain the
+    batch-8 decode profile shows as ~8 us of Scalar and ~4 us of Sync semaphore wait a layer (attention_tkg.py:6004,
+    6021). The V loads it batches are small (~2 MB a step over ~1k packets), so unbatched they cost little."""
+    return os.environ.get("QWEN3_VL_MOE_ATTN_V_NOBATCH", "0") == "1"
+
+
+@contextlib.contextmanager
+def v_dma_unbatched():
+    import importlib
+
+    at = importlib.import_module("nkilib.core.attention.attention_tkg")
+    orig = at._compute_dma_batch_params
+    hits = {"v": 0, "k": 0}
+
+    def patched(*args, **kwargs):
+        caller = sys._getframe(1).f_code.co_name
+        if "pv_matmul" in caller:  # _compute_pv_matmul_and_store / _compute_swapped_pv_matmul_and_store: the V loads
+            hits["v"] += 1
+            return 1, 1
+        hits["k"] += 1
+        return orig(*args, **kwargs)
+
+    at._compute_dma_batch_params = patched
+    try:
+        yield
+    finally:
+        at._compute_dma_batch_params = orig
+        print(f"KMM attention V unbatched traced: {hits['v']} V batch plans -> 1, {hits['k']} K plans kept", file=sys.stderr,
+              flush=True)
+
+
 def maybe():
     stack = contextlib.ExitStack()
     if norm_dma_enabled():
@@ -123,4 +157,6 @@ def maybe():
         stack.enter_context(qkv_i_column_tiling())
     if enabled():
         stack.enter_context(hwdge_weight_loads())
+    if v_nobatch_enabled():
+        stack.enter_context(v_dma_unbatched())
     return stack
