@@ -135,6 +135,12 @@ class _NisaRsqrt:
             return self._nisa.activation(dst, op=op, data=data, bias=bias, scale=scale, **kwargs)
         self.calls += 1
         nisa, nl = self._nisa, self._nl
+        if self._engine == "e":
+            # rsqrt(m) = exp(-0.5 * ln(m)), m = scale * data + bias, both on Scalar: ln and exp may share the activation
+            # table that the router softmax (exp) and the experts' silu use, so no table switch per norm
+            nisa.activation(dst, op=nl.log, data=data, bias=bias, scale=scale)
+            nisa.activation(dst, op=nl.exp, data=dst, scale=-0.5)
+            return
         # data is the PSUM sum of squares; Vector reads PSUM, GpSimd does not, so scale+eps runs on Vector into dst
         if bias is None:
             nisa.tensor_scalar(dst=dst, data=data, op0=nl.multiply, operand0=float(scale))
