@@ -38,7 +38,11 @@ def build_blockwise_mapping(expert_affinities: Tensor, *, num_local_experts: int
     sharded = tp_degree > 1 and num_local_experts % tp_degree == 0
     experts_per_rank = num_local_experts // tp_degree if sharded else num_local_experts
     num_blocks = _num_blocks(tokens, num_experts_per_token, num_local_experts, block_size)
-    if _kernels_apply(selected, tokens, experts_per_rank, chunk, f_len, block_size):
+    # QWEN3_VL_MOE_MAP_TORCH=1: build the mapping in torch even where the kernels apply (A/B of their serial DMAs)
+    import os
+
+    if os.environ.get("QWEN3_VL_MOE_MAP_TORCH", "0") != "1" and _kernels_apply(
+            selected, tokens, experts_per_rank, chunk, f_len, block_size):
         token_position_to_id, block_to_expert = _mapping_by_kernels(
             selected, num_local_experts, experts_per_rank, sharded, num_blocks, block_size, tokens, chunk, f_len,
             moe_group)
