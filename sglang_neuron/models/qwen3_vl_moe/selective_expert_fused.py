@@ -284,6 +284,10 @@ def _selective_expert_moe_tkg(
     # the down PSUM banks on partitions 0/32/64/96, so the PSUM -> SBUF copy runs once a group instead of once a token
     rowgroup = (os.environ.get("QWEN3_VL_MOE_DOWN_ROWGROUP", "0") == "1" and rowstore and T_per_shard > 1
                 and os.environ.get(BATCHED_ENV, "0") == "1" and os.environ.get(FUSED_GATE_UP_ENV, "0") == "1")
+    # QWEN3_VL_MOE_DOWN_ROWGROUP_T: the decode graphs (token counts, comma list) that group; empty = all
+    rowgroup_t = [int(x) for x in os.environ.get("QWEN3_VL_MOE_DOWN_ROWGROUP_T", "").split(",") if x.strip()]
+    if rowgroup_t and getattr(dims, "T_graph", T) not in rowgroup_t:
+        rowgroup = False
     if os.environ.get("QWEN3_VL_MOE_DOWN_ROWGROUP", "0") == "1":
         print(f"[selective_expert_fused] T_per_shard={T_per_shard} down_rowgroup={int(rowgroup)}", file=sys.stderr)
     for local_token_idx in range(T_per_shard):
