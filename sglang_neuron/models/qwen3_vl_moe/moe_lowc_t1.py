@@ -192,9 +192,9 @@ def moe_lowc_t1(x, gamma, router_w, w_all, eps=1e-6):
     nisa.reciprocal(dst=rk, data=ksum)
     aff = nl.ndarray((1, 8), dtype=nl.float32, buffer=nl.sbuf)
     nisa.tensor_scalar(dst=aff, data=ex, op0=nl.multiply, operand0=rk)
-    # row of H half a: a; with the 2-row exchange 1 for the half this core keeps (s), 0 for the one it sends
+    # row of H half a: a (the exchange sends rows [32b, 32b + 2): 1-partition accesses must start 32-aligned)
     XR = nc == 2 and XMODE.startswith("rows")
-    ro = [(1 if a == s else 0) if XR else a for a in range(2)]
+    ro = [0, 1]
     for a in range(2):
         for j in range(NJ):
             nk = min(4, NSL - 4 * j)
@@ -261,8 +261,8 @@ def moe_lowc_t1(x, gamma, router_w, w_all, eps=1e-6):
     recv = nl.ndarray((R, NB * OCH), dtype=nl.float32, buffer=nl.sbuf)
     gp = XMODE.endswith("gp")
     if XR:
-        # the rows of the half the other core keeps (row ro = 0) into its rows of that half (ro = 1)
-        pieces = [(r - 1, r, c0, wd) for r, c0, _, wd in rows(s)]
+        # both rows of every block: the other core's half sits in the same row there
+        pieces = [(r - ro[s], r - ro[s], c0, wd) for r, c0, _, wd in rows(s)]
     else:
         pieces = [(None, None, 0, NB * OCH)]
     kw = dict(dma_engine=nisa.dma_engine.gpsimd_dma) if gp else {}
@@ -273,7 +273,7 @@ def moe_lowc_t1(x, gamma, router_w, w_all, eps=1e-6):
             if rs is None:
                 src, dst = accs[:, cc : cc + step], recv[:, cc : cc + step]
             else:
-                src, dst = accs[rs : rs + 1, cc : cc + step], recv[rd : rd + 1, cc : cc + step]
+                src, dst = accs[rs : rs + 2, cc : cc + step], recv[rd : rd + 2, cc : cc + step]
             nisa.sendrecv(src=src, dst=dst, send_to_rank=1 - s, recv_from_rank=1 - s, pipe_id=pipe, **kw)
             pipe += 1
     nisa.tensor_tensor(dst=accs, data1=accs, data2=recv, op=nl.add)
