@@ -46,15 +46,21 @@ class _NisaCteHwdge:
     ~29 ms of the ~106 ms kernel issuing the per-block expert weight loads (bwmm_shard_on_block.py:1441)."""
 
     def __init__(self, nisa):
-        self._nisa, self.calls = nisa, 0
+        self._nisa, self.calls, self.indirect = nisa, 0, 0
 
     def __getattr__(self, name):
         return getattr(self._nisa, name)
 
     def dma_copy(self, *args, **kwargs):
         if kwargs.get("dge_mode") is None:
-            kwargs["dge_mode"] = self._nisa.dge_mode.hwdge
-            self.calls += 1
+            try:
+                out = self._nisa.dma_copy(*args, **dict(kwargs, dge_mode=self._nisa.dge_mode.hwdge))
+                self.calls += 1
+                return out
+            except Exception as e:  # an indirect (gather/scatter) DMA: software DGE only
+                if "only supports SWDGE" not in str(e):
+                    raise
+                self.indirect += 1
         return self._nisa.dma_copy(*args, **kwargs)
 
 
@@ -76,7 +82,7 @@ def _cte_hwdge():
             yield
         finally:
             mod.nisa = orig
-            print(f"KMM moe_cte hwdge traced: {proxy.calls} dma_copy -> hwdge", file=sys.stderr, flush=True)
+            print(f"KMM moe_cte hwdge traced: {proxy.calls} dma_copy -> hwdge, {proxy.indirect} indirect left on swdge", file=sys.stderr, flush=True)
 
     return ctx()
 
