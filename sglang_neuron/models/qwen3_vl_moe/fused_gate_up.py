@@ -30,6 +30,9 @@ GU_COLTILE_ENV = "QWEN3_VL_MOE_GU_COLTILE"
 # the column tiles only pay off in serving at the 16-row decode graph (12.55 vs 12.84 ms a step); at 8 rows and 1 they
 # cost a little (8.98 vs 8.92, 4.51 vs 4.44 ms), so they run only when the graph has at least this many tokens
 GU_COLTILE_MIN_T_ENV = "QWEN3_VL_MOE_GU_COLTILE_MIN_T"
+# QWEN3_VL_MOE_GU_PSUM_ACT=1 (batched experts, no LNC exchange): silu reads gate and the multiply reads up straight
+# from the gate/up PSUM banks, no [1, K * 2I] PSUM -> SBUF copy on Vector first
+GU_PSUM_ACT_ENV = "QWEN3_VL_MOE_GU_PSUM_ACT"
 
 
 def fused_gate_up_load(gate_up_w, dims, sbm, name="fgu_w", dma_kw=None):
@@ -280,34 +283,55 @@ def batched_experts_t1(hidden, expert_idx, token_idx, gate_up_all, down_all, aff
             else:
                 b, c = k // per_bank, (k % per_bank) * W
                 nisa.nc_matmul(gu_ps[b][0:1, c : c + W], x, w_k, accumulate=(h1 > 0))
-    gu = sbm.alloc_stack((1, K * W), dtype=nl.float32, name="bx_gu", buffer=nl.sbuf, align=4)
-    if coltile:
-        for k in range(K):
-            g, c = k % NG, (k // NG) * W
-            nisa.tensor_copy(dst=gu[0:1, k * W : (k + 1) * W], src=gu_ps[0][32 * g : 32 * g + 1, c : c + W])
-    else:
+    no_clamp = all(v is None for v in (params.gate_clamp_lower_limit, params.gate_clamp_upper_limit,
+                                       params.up_clamp_lower_limit, params.up_clamp_upper_limit))
+    psum_act = os.environ.get(GU_PSUM_ACT_ENV, "0") == "1" and not coltile and dims.num_shards == 1 and no_clamp
+    if os.environ.get(GU_PSUM_ACT_ENV, "0") == "1":
+        print(f"[fused_gate_up] batched experts T_graph={getattr(dims, 'T_graph', dims.T)} psum_act={int(psum_act)}",
+              file=sys.stderr, flush=True)
+    if psum_act:
+        act = sbm.alloc_stack((1, K * I), dtype=nl.float32, name="bx_act", buffer=nl.sbuf, align=4)
+        act_fn = get_nl_act_fn_from_type(params.activation_fn)
         for b in range(nb):
             k0, k1 = b * per_bank, min(K, (b + 1) * per_bank)
-            nisa.tensor_copy(dst=gu[0:1, k0 * W : k1 * W], src=gu_ps[b][0:1, 0 : (k1 - k0) * W])
+            kk = k1 - k0
+            dst = act.ap(pattern=[[K * I, 1], [I, kk], [1, I]], offset=k0 * I)
+            gate_p = gu_ps[b].ap(pattern=[[n, 1], [W, kk], [1, I]], offset=0)
+            up_p = gu_ps[b].ap(pattern=[[n, 1], [W, kk], [1, I]], offset=I)
+            nisa.activation(dst=dst, op=act_fn, data=gate_p, scale=1.0)
+            nisa.tensor_tensor(dst=dst, data1=dst, data2=up_p, op=nl.multiply)
+        act3 = act.reshape_dim(dim=1, shape=(K, I))
+        aff_b = affinity.ap(pattern=[[K, 1], [1, K], [0, I]], offset=0)
+        nisa.tensor_tensor(dst=act3, data1=act3, data2=aff_b, op=nl.multiply)
+    else:
+        gu = sbm.alloc_stack((1, K * W), dtype=nl.float32, name="bx_gu", buffer=nl.sbuf, align=4)
+        if coltile:
+            for k in range(K):
+                g, c = k % NG, (k // NG) * W
+                nisa.tensor_copy(dst=gu[0:1, k * W : (k + 1) * W], src=gu_ps[0][32 * g : 32 * g + 1, c : c + W])
+        else:
+            for b in range(nb):
+                k0, k1 = b * per_bank, min(K, (b + 1) * per_bank)
+                nisa.tensor_copy(dst=gu[0:1, k0 * W : k1 * W], src=gu_ps[b][0:1, 0 : (k1 - k0) * W])
 
-    if dims.num_shards > 1:
-        recv = sbm.alloc_stack((1, K * W), dtype=nl.float32, name="bx_recv", buffer=nl.sbuf, align=4)
-        nisa.sendrecv(
-            src=gu, dst=recv, send_to_rank=(1 - dims.shard_id), recv_from_rank=(1 - dims.shard_id), pipe_id=0
-        )
-        nisa.tensor_tensor(dst=gu, data1=gu, data2=recv, op=nl.add)
+        if dims.num_shards > 1:
+            recv = sbm.alloc_stack((1, K * W), dtype=nl.float32, name="bx_recv", buffer=nl.sbuf, align=4)
+            nisa.sendrecv(
+                src=gu, dst=recv, send_to_rank=(1 - dims.shard_id), recv_from_rank=(1 - dims.shard_id), pipe_id=0
+            )
+            nisa.tensor_tensor(dst=gu, data1=gu, data2=recv, op=nl.add)
 
-    g4 = gu.reshape_dim(dim=1, shape=(K, 2, I))
-    gate_v, up_v = g4.select(dim=2, index=0), g4.select(dim=2, index=1)  # [1, K, I]
-    _clamp_lower_upper_limit(gate_v, params.gate_clamp_lower_limit, params.gate_clamp_upper_limit)
-    nisa.activation(dst=gate_v, op=get_nl_act_fn_from_type(params.activation_fn), data=gate_v, scale=1.0)
-    _clamp_lower_upper_limit(up_v, params.up_clamp_lower_limit, params.up_clamp_upper_limit)
-    act = sbm.alloc_stack((1, K * I), dtype=nl.float32, name="bx_act", buffer=nl.sbuf, align=4)
-    act3 = act.reshape_dim(dim=1, shape=(K, I))
-    nisa.tensor_tensor(dst=act3, data1=gate_v, data2=up_v, op=nl.multiply)
-    # routing weight: row 0 of the [pmax, K] affinity tile, broadcast over I (stride 0)
-    aff_b = affinity.ap(pattern=[[K, 1], [1, K], [0, I]], offset=0)
-    nisa.tensor_tensor(dst=act3, data1=act3, data2=aff_b, op=nl.multiply)
+        g4 = gu.reshape_dim(dim=1, shape=(K, 2, I))
+        gate_v, up_v = g4.select(dim=2, index=0), g4.select(dim=2, index=1)  # [1, K, I]
+        _clamp_lower_upper_limit(gate_v, params.gate_clamp_lower_limit, params.gate_clamp_upper_limit)
+        nisa.activation(dst=gate_v, op=get_nl_act_fn_from_type(params.activation_fn), data=gate_v, scale=1.0)
+        _clamp_lower_upper_limit(up_v, params.up_clamp_lower_limit, params.up_clamp_upper_limit)
+        act = sbm.alloc_stack((1, K * I), dtype=nl.float32, name="bx_act", buffer=nl.sbuf, align=4)
+        act3 = act.reshape_dim(dim=1, shape=(K, I))
+        nisa.tensor_tensor(dst=act3, data1=gate_v, data2=up_v, op=nl.multiply)
+        # routing weight: row 0 of the [pmax, K] affinity tile, broadcast over I (stride 0)
+        aff_b = affinity.ap(pattern=[[K, 1], [1, K], [0, I]], offset=0)
+        nisa.tensor_tensor(dst=act3, data1=act3, data2=aff_b, op=nl.multiply)
 
     # [1, 2I] per expert pair → [2I, 1]: column j of one PSUM tile, then one cast to bf16
     tp = psum((W, P), 2, "bx_tp")
