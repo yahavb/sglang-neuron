@@ -256,7 +256,34 @@ class TransformerForCausalLM(nn.Module):
                                          kv_heads=attn.num_kv_heads, q_heads=attn.num_heads,
                                          page=first["block_size"])
             fused_norm = os.environ.get(ATTN_FUSED_NORM_ENV, "0") == "1"
-            for layer in self.layers:
+            # QWEN3_VL_MOE_DECODE_HALVES=<rows,...>: those decode graphs run each layer on two halves of the batch in
+            # turn, with no data between them, so one half's all-reduces overlap the other half's kernels
+            halves_t = [int(v) for v in os.environ.get("QWEN3_VL_MOE_DECODE_HALVES", "").split(",") if v.strip()]
+            rows = hidden.shape[0]
+            if rows in halves_t and rows % 2 == 0:
+                import sys
+
+                print(f"[transformer] decode halves: {rows} rows -> 2 x {rows // 2}", file=sys.stderr, flush=True)
+                parts = [slice(0, rows // 2), slice(rows // 2, rows)]
+                part_in = [type(inputs)(table=inputs.table[s], update_idx=inputs.update_idx[s], pos_ids=inputs.pos_ids[s],
+                                        active_mask=inputs.active_mask[:, s], max_context=inputs.max_context)
+                           for s in parts]
+                part_cs = [(cos[s], sin[s]) for s in parts]
+                hs = [hidden[s] for s in parts]
+                for layer in self.layers:
+                    for i in range(2):
+                        c_i, s_i = part_cs[i]
+                        if fused_norm:
+                            def attend(x, norm, a=layer.self_attn, c_i=c_i, s_i=s_i, in_i=part_in[i]):
+                                return a.decode(x, c_i, s_i, in_i, norm=norm)
+
+                            attend.fused_norm = True
+                        else:
+                            def attend(x, a=layer.self_attn, c_i=c_i, s_i=s_i, in_i=part_in[i]):
+                                return a.decode(x, c_i, s_i, in_i)
+                        hs[i] = layer(hs[i], attend)
+                hidden = torch.cat(hs, dim=0)
+            for layer in (self.layers if not (rows in halves_t and rows % 2 == 0) else ()):
                 if fused_norm:
                     def attend(x, norm, a=layer.self_attn):
                         return a.decode(x, cos, sin, inputs, norm=norm)
