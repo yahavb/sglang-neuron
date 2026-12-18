@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+import os
 """Qwen3-MoE's sparse MoE block on attention TP with expert parallelism: every rank routes every token (the router is
 replicated: softmax over all experts, top-k, renormalized under norm_topk_prob), runs its share of the experts and the
 TP all-reduce sums the ranks' shares. A decode runs them with the bf16 moe_tkg kernel; a prefill with moe_cte on blocks
@@ -66,8 +67,14 @@ class SparseMoE(nn.Module):
         weights, experts = torch.topk(probs, self.top_k, dim=-1)
         if self.norm_topk_prob:
             weights = weights / weights.sum(dim=-1, keepdim=True)
-        affinities = torch.zeros(x.shape[0], self.num_experts, dtype=torch.float32, device=x.device)
-        affinities = affinities.scatter(1, experts, weights.to(x.dtype).float())
+        if self.prefill and os.environ.get("QWEN3_VL_MOE_AFF_ONEHOT", "0") == "1":
+            # the same [T, E] affinities by a one-hot compare (top-k experts are distinct, so each column sums one
+            # weight): dense Vector work instead of a scatter's chain of indirect DMAs
+            onehot = experts.unsqueeze(-1) == torch.arange(self.num_experts, device=x.device, dtype=experts.dtype)
+            affinities = (onehot.to(torch.float32) * weights.to(x.dtype).float().unsqueeze(-1)).sum(dim=1)
+        else:
+            affinities = torch.zeros(x.shape[0], self.num_experts, dtype=torch.float32, device=x.device)
+            affinities = affinities.scatter(1, experts, weights.to(x.dtype).float())
         if self.prefill:
             # this rank's experts' columns, offset by the rank tensor so that every rank traces one graph
             local = (torch.arange(self.num_local_experts, device=x.device, dtype=torch.int32)
