@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-import os
 """Qwen3-MoE's sparse MoE block on attention TP with expert parallelism: every rank routes every token (the router is
 replicated: softmax over all experts, top-k, renormalized under norm_topk_prob), runs its share of the experts and the
 TP all-reduce sums the ranks' shares. A decode runs them with the bf16 moe_tkg kernel; a prefill with moe_cte on blocks
 of each expert's tokens. With fewer EP ranks than TP ranks, an expert's intermediate dimension shards over the rest."""
+
+import os
 
 import torch
 import torch.nn.functional as F
