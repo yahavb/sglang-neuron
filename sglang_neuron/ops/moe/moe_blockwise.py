@@ -18,6 +18,11 @@ from sglang_neuron.utils.neuron_utils import can_run_kernel
 
 _find_nonzero_indices = nki.jit()(find_nonzero_indices)
 _indexed_flatten = nki.jit()(indexed_flatten)
+if __import__("os").environ.get("QWEN3_VL_MOE_FLATTEN_PAR", "0") == "1":
+    # per-row buffers: the rows' copies no longer serialize on one shared offset/input buffer
+    from sglang_neuron.ops.moe.indexed_flatten_par import indexed_flatten_par
+
+    _indexed_flatten = nki.jit()(indexed_flatten_par)
 _MAX_CHUNK = 16384
 
 
