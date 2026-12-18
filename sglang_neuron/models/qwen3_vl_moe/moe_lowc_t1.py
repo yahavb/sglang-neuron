@@ -38,12 +38,20 @@ SPLIT = os.environ.get("QWEN3_VL_LOWC_T1_SPLIT", "1") == "1"
 _QD = os.environ.get("QWEN3_VL_LOWC_T1_QD", "") or _Q
 # QWEN3_VL_LOWC_T1_OOB=0: weight DMAs without the out-of-range check (the ids are always in range)
 OOB = os.environ.get("QWEN3_VL_LOWC_T1_OOB", "1") == "1"
-# cross-core exchange (QWEN3_VL_LOWC_T1_X): rows = the other core's 2 rows, one sendrecv each (default); rows1 = both
+# cross-core exchange (QWEN3_VL_LOWC_T1_X): q4 (default) = H half a, block b of the down output in PE column tile
+# 2a + b (one matmul per half), so each half's rows start 32-aligned: one sendrecv of the 33 rows of the half the
+# other core stores, and the DMA engines add the two partials as they store (dma_compute, no Vector add);
+# rows = the other core's 2 rows, one sendrecv each; rows1 = both
 # down blocks in column tile 0 (two PSUM banks), so that is one [1, 1024] row; full = the 34 used rows; a "gp" suffix:
 # the same as sendrecvs of <= 256 columns on the GpSimd DMA (SBUF to SBUF)
-XMODE = os.environ.get("QWEN3_VL_LOWC_T1_X", "rows")
+XMODE = os.environ.get("QWEN3_VL_LOWC_T1_X", "q4")
 # QWEN3_VL_LOWC_T1_R4=1: the router's 16 matmuls in the 4 PE column tiles (h1 % 4), the 4 partial rows summed on the PE
 R4 = os.environ.get("QWEN3_VL_LOWC_T1_R4", "0") == "1"
+# QWEN3_VL_LOWC_T1_N16=0: the norm's sum of squares from the transposed x (else from the loaded [16, 128] x, beside the
+# transpose)
+N16 = os.environ.get("QWEN3_VL_LOWC_T1_N16", "1") == "1"
+# QWEN3_VL_LOWC_T1_LGP=1: max8 / find_index8 read the router logits in PSUM (no SBUF copy)
+LGP = os.environ.get("QWEN3_VL_LOWC_T1_LGP", "0") == "1"
 
 
 def _wdma(dst, src, q):
@@ -103,29 +111,43 @@ def moe_lowc_t1(x, gamma, router_w, w_all, eps=1e-6):
     for a in range(2):
         nisa.memset(arow[a], 0.0, engine=nisa.engine.gpsimd)
     ONE = XMODE.startswith("rows1")
+    Q4 = XMODE == "q4"
     acc = nl.ndarray((P, 2 if ONE else 1, OCH), dtype=nl.float32, buffer=nl.psum)  # [row, bank, column]
     nisa.memset(acc, 0.0, engine=nisa.engine.vector)
 
     # norm: x^T [128, 16] (exact bf16 transpose), sum of squares per partition, total broadcast by the PE
     tpx = nl.ndarray((P, H1), dtype=x.dtype, buffer=nl.psum)
-    nisa.nc_transpose(dst=tpx, data=x16)
-    xs = nl.ndarray((P, H1), dtype=nl.float32, buffer=nl.sbuf)
-    nisa.tensor_copy(dst=xs, src=tpx, engine=nisa.engine.vector)
-    sq = nl.ndarray((P, H1), dtype=nl.float32, buffer=nl.sbuf)
-    ss = nl.ndarray((P, 1), dtype=nl.float32, buffer=nl.sbuf)
-    nisa.scalar_tensor_tensor(dst=sq, data=xs, op0=nl.multiply, operand0=1.0, op1=nl.multiply, operand1=xs,
-                              reduce_op=nl.add, reduce_res=ss)
     ps_t = nl.ndarray((P, 1), dtype=nl.float32, buffer=nl.psum)
-    nisa.nc_matmul(ps_t, ones, ss)
+    if N16:
+        # sum of squares of the loaded rows (16 partitions) while the PE transposes x; the ones matmul sums the 16
+        sq = nl.ndarray((H1, P), dtype=nl.float32, buffer=nl.sbuf)
+        ss = nl.ndarray((H1, 1), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.scalar_tensor_tensor(dst=sq, data=x16, op0=nl.multiply, operand0=1.0, op1=nl.multiply, operand1=x16,
+                                  reduce_op=nl.add, reduce_res=ss)
+        nisa.nc_transpose(dst=tpx, data=x16)
+        nisa.nc_matmul(ps_t, ones[0:H1, :], ss)
+        xs = tpx
+    else:
+        nisa.nc_transpose(dst=tpx, data=x16)
+        xs = nl.ndarray((P, H1), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_copy(dst=xs, src=tpx, engine=nisa.engine.vector)
+        sq = nl.ndarray((P, H1), dtype=nl.float32, buffer=nl.sbuf)
+        ss = nl.ndarray((P, 1), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.scalar_tensor_tensor(dst=sq, data=xs, op0=nl.multiply, operand0=1.0, op1=nl.multiply, operand1=xs,
+                                  reduce_op=nl.add, reduce_res=ss)
+        nisa.nc_matmul(ps_t, ones, ss)
     # gamma's transpose after the norm's matmul in PE order (its load may land later than x's)
     tpg = nl.ndarray((P, H1), dtype=gamma.dtype, buffer=nl.psum)
     nisa.nc_transpose(dst=tpg, data=g16)
     gT = nl.ndarray((P, H1), dtype=gamma.dtype, buffer=nl.sbuf)
     nisa.tensor_copy(dst=gT, src=tpg, engine=nisa.engine.vector)
     rstd = nl.ndarray((P, 1), dtype=nl.float32, buffer=nl.sbuf)
-    nisa.tensor_scalar(dst=rstd, data=ps_t, op0=nl.multiply, operand0=1.0 / H, op1=nl.add, operand1=float(eps),
-                       engine=nisa.engine.vector)
-    nisa.activation(dst=rstd, op=nl.rsqrt, data=rstd)
+    if N16:
+        nisa.activation(dst=rstd, op=nl.rsqrt, data=ps_t, scale=1.0 / H, bias=float(eps))
+    else:
+        nisa.tensor_scalar(dst=rstd, data=ps_t, op0=nl.multiply, operand0=1.0 / H, op1=nl.add, operand1=float(eps),
+                           engine=nisa.engine.vector)
+        nisa.activation(dst=rstd, op=nl.rsqrt, data=rstd)
     # bf16((x * rstd) * gamma), the token twice (the two columns of the block-diagonal down stationary)
     xn = nl.ndarray((P, H1, 2), dtype=nl.bfloat16, buffer=nl.sbuf)
     nisa.scalar_tensor_tensor(dst=xn, data=xs.ap(pattern=[[H1, P], [1, H1], [0, 2]], offset=0), op0=nl.multiply,
@@ -152,7 +174,10 @@ def moe_lowc_t1(x, gamma, router_w, w_all, eps=1e-6):
         nisa.nc_matmul(ps_lg, one1, nud, accumulate=False)
         for h1 in range(H1):
             nisa.nc_matmul(ps_lg, xn[:, h1, 0:1], rw[:, h1, :], accumulate=True)
-        nisa.tensor_copy(dst=lg, src=ps_lg, engine=nisa.engine.vector)
+        if LGP:
+            lg = ps_lg
+        else:
+            nisa.tensor_copy(dst=lg, src=ps_lg, engine=nisa.engine.vector)
     top8 = nl.ndarray((1, 8), dtype=nl.float32, buffer=nl.sbuf)
     nisa.max8(dst=top8, src=lg)
     idx8 = nl.ndarray((1, 8), dtype=nl.uint32, buffer=nl.sbuf)
@@ -232,6 +257,12 @@ def moe_lowc_t1(x, gamma, router_w, w_all, eps=1e-6):
     for k in range(NSL):
         c, j = k % 4, k // 4
         for b in range(2):
+            if Q4:
+                for a in range(2):  # stationary column [h; 0] / [0; h]: H half a only, into row 32 (2a + b)
+                    q = 2 * a + b
+                    nisa.nc_matmul(acc[CW * q : CW * q + 1, 0, :], hT[:, j, CW * c + a : CW * c + a + 1], dn(k, b),
+                                   tile_position=(0, CW * q), tile_size=(P, CW), accumulate=True)
+                continue
             q, bank = (0, b) if ONE else (b, 0)
             nisa.nc_matmul(acc[CW * q : CW * q + 2, bank, :], hT[:, j, CW * c : CW * c + 2], dn(k, b),
                            tile_position=(0, CW * q), tile_size=(P, CW), accumulate=True)
@@ -239,12 +270,14 @@ def moe_lowc_t1(x, gamma, router_w, w_all, eps=1e-6):
     out = nl.ndarray((T, H), dtype=nl.float32, buffer=nl.shared_hbm)
     # SBUF copy: [row, column] with row 32b + ro[a], column j: H column (2a + b) * 512 + j; rows1: row ro[a], column
     # 512b + j
-    R, NB = (2, 2) if ONE else (CW + 2, 1)
+    R, NB = (2, 2) if ONE else ((3 * CW + 1) if Q4 else (CW + 2), 1)
     accs = nl.ndarray((R, NB * OCH), dtype=nl.float32, buffer=nl.sbuf)
     nisa.tensor_copy(dst=accs, src=acc.ap(pattern=[[NB * OCH, R], [1, NB * OCH]], offset=0),
                      engine=nisa.engine.vector)
 
     def rows(a):  # (SBUF row, first column, H column, width) of H half a
+        if Q4:
+            return [(CW * (2 * a + b), 0, (2 * a + b) * OCH, OCH) for b in range(2)]
         if ONE:
             return [(ro[a], 0, a * 2 * OCH, 2 * OCH)]
         return [(CW * b + ro[a], 0, (2 * a + b) * OCH, OCH) for b in range(2)]
@@ -259,6 +292,16 @@ def moe_lowc_t1(x, gamma, router_w, w_all, eps=1e-6):
         store(1)
         return out
     recv = nl.ndarray((R, NB * OCH), dtype=nl.float32, buffer=nl.sbuf)
+    if Q4:
+        # send the 33 rows of the other core's half, receive this core's half's rows from it; store mine + theirs
+        h0 = 2 * CW * (1 - s)
+        h1_ = 2 * CW * s
+        nisa.sendrecv(src=accs[h0 : h0 + CW + 1], dst=recv[h1_ : h1_ + CW + 1], send_to_rank=1 - s,
+                      recv_from_rank=1 - s, pipe_id=0)
+        for r, c0, hc, wd in rows(s):
+            nisa.dma_compute(dst=out[:, hc : hc + wd], srcs=[accs[r : r + 1, c0 : c0 + wd], recv[r : r + 1, c0 : c0 + wd]],
+                             scales=[1.0, 1.0], reduce_op=nl.add)
+        return out
     gp = XMODE.endswith("gp")
     if XR:
         # both rows of every block: the other core's half sits in the same row there
