@@ -201,7 +201,23 @@ def noswap_down_row_store(acc, output, token_idx, dims, sbm):
     nisa.dma_copy(dst=output[nl.ds(token_idx, 1), nl.ds(off, Hs)], src=row[0:1, 0:Hs])
 
 
-def batched_experts_t1(hidden, expert_idx, token_idx, gate_up_all, down_all, affinity, acc, params, dims, sbm):
+def noswap_down_group_store(acc, output, token0, rows, dims, sbm):
+    """QWEN3_VL_MOE_DOWN_ROWGROUP: the down sums of ``rows`` tokens (token0..) on PSUM partitions 0, 32, 64, 96 →
+    output[token, this shard's H]. One copy per PSUM bank over partitions 0..32*(rows-1) (an engine's cost is its free
+    size, not its partitions, so the rows between ride along), then one DMA per token."""
+    Hs, n = dims.H_per_shard, dims._psum_fmax
+    off = dims.H1_offset * dims.H0
+    p = 32 * (rows - 1) + 1
+    tile = sbm.alloc_stack((dims._pmax, Hs), dtype=output.dtype, name="fdn_rows", buffer=nl.sbuf)
+    for c in range(len(acc)):
+        size = min(n, Hs - c * n)
+        nisa.tensor_copy(dst=tile[0:p, c * n : c * n + size], src=acc[c][0:p, 0:size])
+    for g in range(rows):
+        nisa.dma_copy(dst=output[nl.ds(token0 + g, 1), nl.ds(off, Hs)], src=tile[32 * g : 32 * g + 1, 0:Hs])
+
+
+def batched_experts_t1(hidden, expert_idx, token_idx, gate_up_all, down_all, affinity, acc, params, dims, sbm,
+                       acc_row=None):
     """All K routed experts of one token at once (T = 1, 2I <= 128, K even), summed into acc [1, H_per_shard] PSUM.
 
     The per-expert path is a serial chain per expert (gate/up matmuls, PSUM copy, transpose, copy, LNC exchange,
@@ -319,7 +335,14 @@ def batched_experts_t1(hidden, expert_idx, token_idx, gate_up_all, down_all, aff
     for j in range(P):
         for c in range(len(acc)):
             size = min(n, Hs - c * n)
-            nisa.nc_matmul(
-                acc[c][0:1, 0:size], act_t[0:W, j : j + 1], dn_w[j].slice(dim=1, start=c * n, end=c * n + size),
-                accumulate=(j > 0),
-            )
+            if acc_row is None:
+                nisa.nc_matmul(
+                    acc[c][0:1, 0:size], act_t[0:W, j : j + 1], dn_w[j].slice(dim=1, start=c * n, end=c * n + size),
+                    accumulate=(j > 0),
+                )
+            else:  # row group: this token's sum lands on PSUM partition acc_row (PE column tile acc_row)
+                nisa.nc_matmul(
+                    acc[c][acc_row : acc_row + 1, 0:size], act_t[0:W, j : j + 1],
+                    dn_w[j].slice(dim=1, start=c * n, end=c * n + size),
+                    accumulate=(j > 0), tile_position=(0, acc_row), tile_size=(dims._pmax, 32),
+                )

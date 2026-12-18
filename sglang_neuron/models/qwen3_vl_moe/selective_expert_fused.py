@@ -53,6 +53,7 @@ from sglang_neuron.models.qwen3_vl_moe.fused_gate_up import (
     fused_gate_up_swap,
     noswap_down_accumulate,
     noswap_down_store,
+    noswap_down_group_store,
     noswap_down_row_store,
     batched_experts_t1,
 )
@@ -279,6 +280,12 @@ def _selective_expert_moe_tkg(
     dims.T_graph = T  # the graph's token count, for choices that depend on the decode batch (gate/up column tiles)
     dims.T = 1
 
+    # QWEN3_VL_MOE_DOWN_ROWGROUP=1 (batched experts + row store, more than one token a core): groups of 4 tokens share
+    # the down PSUM banks on partitions 0/32/64/96, so the PSUM -> SBUF copy runs once a group instead of once a token
+    rowgroup = (os.environ.get("QWEN3_VL_MOE_DOWN_ROWGROUP", "0") == "1" and rowstore and T_per_shard > 1
+                and os.environ.get(BATCHED_ENV, "0") == "1" and os.environ.get(FUSED_GATE_UP_ENV, "0") == "1")
+    if os.environ.get("QWEN3_VL_MOE_DOWN_ROWGROUP", "0") == "1":
+        print(f"[selective_expert_fused] T_per_shard={T_per_shard} down_rowgroup={int(rowgroup)}", file=sys.stderr)
     for local_token_idx in range(T_per_shard):
         global_token_idx = local_token_idx + T_offset
         sbm.set_name_prefix(f"T{global_token_idx}_")
@@ -301,7 +308,8 @@ def _selective_expert_moe_tkg(
                 params.expert_params.expert_affinities_scaling_mode == ExpertAffinityScaleMode.POST_SCALE,
                 "noswap down folds the POST_SCALE affinity into the activation",
             )
-            down_acc = down_psum_banks(dims, sbm, f"T{global_token_idx}_fdn_acc")
+            if not rowgroup or local_token_idx % 4 == 0:
+                down_acc = down_psum_banks(dims, sbm, f"T{global_token_idx}_fdn_acc")
 
         batched = os.environ.get(BATCHED_ENV, "0") == "1" and noswap_down and fused_gate_up
         print(f"KMM selective trace: fused={int(fused_gate_up)} noswap={int(noswap_down)} "
@@ -318,6 +326,7 @@ def _selective_expert_moe_tkg(
                 params=params,
                 dims=dims,
                 sbm=sbm,
+                acc_row=32 * (local_token_idx % 4) if rowgroup else None,
             )
         prefetch = os.environ.get(PREFETCH_ENV, "0") == "1" and noswap_down and fused_gate_up and not batched
         pre_gu, pre_dn = [None] * dims.K, [None] * dims.K
@@ -491,7 +500,11 @@ def _selective_expert_moe_tkg(
 
             sbm.increment_section()
         sbm.close_scope()
-        if noswap_down and rowstore:
+        if rowgroup:
+            if local_token_idx % 4 == 3 or local_token_idx == T_per_shard - 1:
+                g0 = local_token_idx - local_token_idx % 4
+                noswap_down_group_store(down_acc, output, g0 + T_offset, local_token_idx - g0 + 1, dims, sbm)
+        elif noswap_down and rowstore:
             noswap_down_row_store(down_acc, output, global_token_idx, dims, sbm)
         elif noswap_down:
             noswap_down_store(down_acc, output_temp[0 : dims.H0, 0 : dims.H1_shard, local_token_idx], dims, sbm)
