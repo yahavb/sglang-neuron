@@ -56,7 +56,7 @@ from sglang_neuron.models.qwen3_vl_moe.fused_gate_up import (
     batched_experts_t1,
     DOWN_LOAD_SCALAR_ENV,
 )
-from sglang_neuron.models.qwen3_vl_moe.dedupe_experts import DEDUPE_ENV, dedupe_experts_tkg
+from sglang_neuron.models.qwen3_vl_moe.dedupe_experts import DEDUPE_ENV, DEDUPE_WS_ENV, dedupe_experts_tkg
 from nkilib.core.utils.kernel_helpers import get_nl_act_fn_from_type
 
 # QWEN3_VL_MOE_DOWN_NOSWAP=1: the down projection with the activation stationary, experts summed in PSUM
@@ -301,6 +301,7 @@ def _selective_expert_moe_tkg(
             dn_engine=nisa.engine.scalar if os.environ.get(DOWN_LOAD_SCALAR_ENV, "0") == "1" else None,
             gate_clamp=(params.gate_clamp_lower_limit, params.gate_clamp_upper_limit),
             up_clamp=(params.up_clamp_lower_limit, params.up_clamp_upper_limit),
+            ws=os.environ.get(DEDUPE_WS_ENV, "0") == "1",
         )
 
     for local_token_idx in range(0 if dedupe else T_per_shard):

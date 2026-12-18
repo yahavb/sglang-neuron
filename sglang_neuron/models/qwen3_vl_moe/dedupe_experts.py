@@ -26,16 +26,21 @@ from nkilib.core.moe.moe_tkg.mlp_tkg_gate_up_projection import _clamp_lower_uppe
 from nkilib.core.utils.kernel_assert import kernel_assert
 
 DEDUPE_ENV = "QWEN3_VL_MOE_DEDUPE"
+DEDUPE_WS_ENV = "QWEN3_VL_MOE_DEDUPE_WS"
 CH = 8  # slots a chunk (one load buffer)
 
 
 def dedupe_experts_tkg(
     input_sb, t0, Tl, idx_src, aff_src, gate_up_all, down_all, out_view, H0, H1, I, K, E, act_fn, sbm,
-    dn_engine=None, gate_clamp=(None, None), up_clamp=(None, None),
+    dn_engine=None, gate_clamp=(None, None), up_clamp=(None, None), ws=False,
 ):
     """input_sb [H0, T, H1] (h = h0 * H1 + h1); this core's tokens are t0 .. t0 + Tl.
     idx_src [T, K] int32 and aff_src [T, E] (dense routing weights) in HBM or SBUF.
-    gate_up_all [E, H, 2, I], down_all [E, I, H] in HBM. out_view [H0, H1, Tl] (SBUF) gets the weighted expert sum."""
+    gate_up_all [E, H, 2, I], down_all [E, I, H] in HBM. out_view [H0, H1, Tl] (SBUF) gets the weighted expert sum.
+    ws (QWEN3_VL_MOE_DEDUPE_WS=1): the weights are the stationary operand and the Tl tokens move, so a matmul streams Tl
+    columns instead of 2I (gate/up) or 512 (down). gate/up lands as [2I, Tl] a slot and one PE transpose a slot puts it
+    back to [Tl, 2I]; down takes [2I, 128] weight columns h = h0 * H1 + h1 for one h1 and lands as [H0, Tl] in the
+    output layout, so the final transposes go too."""
     W = 2 * I
     Hs = H0 * H1
     n = 512
@@ -125,7 +130,8 @@ def dedupe_experts_tkg(
                 dge_mode=hw, oob_mode=skip, **dn_kw,
             )
 
-    acc = [psum((Tl, n), f"dd_acc{cc}") for cc in range(NB)]
+    acc = None if ws else [psum((Tl, n), f"dd_acc{cc}") for cc in range(NB)]
+    acc_ws = psum((H0, H1, Tl), "dd_acc_ws") if ws else None
     load(0)
     if NCH > 1:
         for p in range(CH // 2):  # finite stale rows for the second buffer's first (possibly partial) chunk
@@ -136,14 +142,23 @@ def dedupe_experts_tkg(
     for c in range(NCH):
         b = c % 2
         gu_ps = [psum((Tl, n), f"dd_gu_ps{c}_{q}") for q in range(nbank)]
+        if ws:
+            gT = psum((W, CH * Tl), f"dd_gT{c}")
         for h1 in range(H1):
             x = input_sb.slice(dim=1, start=t0, end=t0 + Tl).select(dim=2, index=h1)  # [H0, Tl]
             for j in range(CH):
+                wj = gu_buf[b][j].flatten_dims(2, 3).select(dim=1, index=h1)  # [H0, 2I]
+                if ws:
+                    nisa.nc_matmul(gT[0:W, j * Tl : (j + 1) * Tl], wj, x, accumulate=(h1 > 0))
+                else:
+                    q, col = j // per_bank, (j % per_bank) * W
+                    nisa.nc_matmul(gu_ps[q][0:Tl, col : col + W], x, wj, accumulate=(h1 > 0))
+        if ws:
+            gTs = sb((W, CH * Tl), f32, f"dd_gTs{c}")
+            nisa.tensor_copy(dst=gTs, src=gT)
+            for j in range(CH):
                 q, col = j // per_bank, (j % per_bank) * W
-                nisa.nc_matmul(
-                    gu_ps[q][0:Tl, col : col + W], x, gu_buf[b][j].flatten_dims(2, 3).select(dim=1, index=h1),
-                    accumulate=(h1 > 0),
-                )
+                nisa.nc_transpose(dst=gu_ps[q][0:Tl, col : col + W], data=gTs[0:W, j * Tl : (j + 1) * Tl])
         gu = sb((Tl, CH * W), f32, f"dd_gu_sb{c}")
         for q in range(nbank):
             j0, j1 = q * per_bank, min(CH, (q + 1) * per_bank)
@@ -170,6 +185,14 @@ def dedupe_experts_tkg(
         act_t = sb((W, (CH // 2) * Tl), wdt, f"dd_act_t{c}")
         nisa.tensor_copy(dst=act_t, src=tp)
         for p in range(CH // 2):
+            if ws:
+                dn_v = dn_buf[b][p].reshape_dim(dim=1, shape=(H0, H1))  # [2I, H0, H1]
+                for h1 in range(H1):
+                    nisa.nc_matmul(
+                        acc_ws.select(dim=1, index=h1), dn_v.select(dim=2, index=h1),
+                        act_t[0:W, p * Tl : (p + 1) * Tl], accumulate=not (c == 0 and p == 0),
+                    )
+                continue
             for cc in range(NB):
                 nisa.nc_matmul(
                     acc[cc][0:Tl, 0:n], act_t[0:W, p * Tl : (p + 1) * Tl],
@@ -179,6 +202,9 @@ def dedupe_experts_tkg(
         if c + 2 < NCH:
             load(c + 2)
 
+    if ws:
+        nisa.tensor_copy(dst=out_view, src=acc_ws)
+        return
     # [Tl, H] (h = h0 * H1 + h1) -> out_view [H0, H1, Tl]
     stage = sb((Tl, Hs), f32, "dd_stage")
     for cc in range(NB):
