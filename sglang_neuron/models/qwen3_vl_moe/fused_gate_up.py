@@ -32,6 +32,7 @@ GU_COLTILE_ENV = "QWEN3_VL_MOE_GU_COLTILE"
 GU_COLTILE_MIN_T_ENV = "QWEN3_VL_MOE_GU_COLTILE_MIN_T"
 # fp8 experts (QWEN3_VL_MOE_FP8_EXPERTS): the [E, 2I] fp32 scales of the kernel being traced (selective.py sets it)
 FP8_SCALES = None
+FP8_ACT_MAX = 448.0
 
 
 def fused_gate_up_load(gate_up_w, dims, sbm, name="fgu_w", dma_kw=None):
@@ -244,7 +245,7 @@ def batched_experts_t1(hidden, expert_idx, token_idx, gate_up_all, down_all, aff
         dn_sync_every = K + 1
     sw_kw = {"dge_mode": nisa.dge_mode.swdge}  # software DGE runs on GpSimd; engine= is hwdge-only
     on_sw = [k for k in range(K) if spread and k % 3 == 2]
-    print(f"KMM batched trace: gu_coltile={int(os.environ.get(GU_COLTILE_ENV, '0') == '1' and getattr(dims, 'T_graph', dims.T) >= int(os.environ.get(GU_COLTILE_MIN_T_ENV, '16')))} T={getattr(dims, 'T_graph', dims.T)} down_load_scalar={int(bool(dn_kw))} load_spread={int(spread)} dn_sync_every={dn_sync_every} T_graph={getattr(dims, "T_graph", dims.T)} gpsimd experts={on_sw} fp8={int(FP8_SCALES is not None)}",
+    print(f"KMM batched trace: gu_coltile={int(os.environ.get(GU_COLTILE_ENV, '0') == '1' and getattr(dims, 'T_graph', dims.T) >= int(os.environ.get(GU_COLTILE_MIN_T_ENV, '16')))} T={getattr(dims, 'T_graph', dims.T)} down_load_scalar={int(bool(dn_kw))} load_spread={int(spread)} dn_sync_every={dn_sync_every} T_graph={getattr(dims, "T_graph", dims.T)} gpsimd experts={on_sw} fp8={int(FP8_SCALES is not None)} fp8_double_row={int(FP8_SCALES is not None and os.environ.get('QWEN3_VL_MOE_FP8_DOUBLE_ROW', '0') == '1')}",
           file=sys.stderr, flush=True)
     gu_w, dn_w = [], []
     for j in range(P):
@@ -281,13 +282,29 @@ def batched_experts_t1(hidden, expert_idx, token_idx, gate_up_all, down_all, aff
     per_bank = n // W
     nb = (K + per_bank - 1) // per_bank
     coltile = os.environ.get(GU_COLTILE_ENV, "0") == "1" and getattr(dims, "T_graph", dims.T) >= int(os.environ.get(GU_COLTILE_MIN_T_ENV, "16"))
+    # QWEN3_VL_MOE_FP8_DOUBLE_ROW=1 (with fp8 experts): the token's hidden is cast to fp8 too (unscaled: post-norm
+    # values, clamped to +-448) so gate/up runs in the Tensor Engine's fp8 double-row mode, 256 H a matmul
+    double_row = scales is not None and os.environ.get("QWEN3_VL_MOE_FP8_DOUBLE_ROW", "0") == "1"
+    if double_row:
+        coltile = False  # double_row and column tiling do not combine
+        kernel_assert(H1s % 2 == 0, "fp8 double-row gate/up pairs the H tiles")
+        hq = sbm.alloc_stack((H0, H1s), dtype=gu_w[0].dtype, name="bx_hq", buffer=nl.sbuf)
+        nisa.tensor_scalar(dst=hq, data=hidden.select(dim=1, index=0), op0=nl.minimum, operand0=FP8_ACT_MAX,
+                           op1=nl.maximum, operand1=-FP8_ACT_MAX)
     NG = 4  # column tiles of 32
     if coltile:
         kernel_assert(((K + NG - 1) // NG) * W <= n, "column-tiled gate/up keeps a tile's experts in one PSUM bank")
         nb = 1
     gu_ps = [psum((dims._pmax, n), b, f"bx_gu_ps{b}") for b in range(nb)]
     h1_dim = dims.hidden_layout.get_h1_dim()
-    for h1 in range(H1s):
+    for j in range(H1s // 2 if double_row else 0):
+        xq = hq.slice(dim=1, start=2 * j, end=2 * j + 2).expand_dim(2)  # [H0, 2, 1]
+        for k in range(K):
+            w_k = gu_w[k].flatten_dims(2, 3).slice(dim=1, start=2 * j, end=2 * j + 2)  # [H0, 2, 2I]
+            b, c = k // per_bank, (k % per_bank) * W
+            nisa.nc_matmul(gu_ps[b][0:1, c : c + W], xq, w_k, accumulate=(j > 0),
+                           perf_mode=nisa.matmul_perf_mode.double_row)
+    for h1 in range(0 if double_row else H1s):
         x = hidden.select(dim=h1_dim, index=h1)  # [H0, 1]
         for k in range(K):
             w_k = gu_w[k].flatten_dims(2, 3).select(dim=1, index=h1)
