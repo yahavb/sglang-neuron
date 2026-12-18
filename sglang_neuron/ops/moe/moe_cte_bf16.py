@@ -50,6 +50,8 @@ class _NisaCteHwdge:
         import os
 
         self.split = int(os.environ.get("QWEN3_VL_MOE_CTE_HWDGE_SPLIT", "0"))
+        # QWEN3_VL_MOE_CTE_HWDGE_SPLIT_ENG=a,b: the last slots of each group of n DMAs go to these queues (default scalar)
+        self.engs = [e for e in os.environ.get("QWEN3_VL_MOE_CTE_HWDGE_SPLIT_ENG", "scalar").split(",") if e]
 
     def __getattr__(self, name):
         return getattr(self._nisa, name)
@@ -60,8 +62,9 @@ class _NisaCteHwdge:
                 kw = dict(kwargs, dge_mode=self._nisa.dge_mode.hwdge)
                 # QWEN3_VL_MOE_CTE_HWDGE_SPLIT=n: every n-th hardware-DGE DMA is issued from the Scalar queue (the
                 # rest stay on Sync, which spends ~23 ms of a 544-token prefill issuing them)
-                if self.split and "engine" not in kw and self.calls % self.split == self.split - 1:
-                    kw["engine"] = self._nisa.engine.scalar
+                k = self.calls % self.split - (self.split - len(self.engs)) if self.split else -1
+                if k >= 0 and "engine" not in kw:
+                    kw["engine"] = getattr(self._nisa.engine, self.engs[k])
                 out = self._nisa.dma_copy(*args, **kw)
                 self.calls += 1
                 return out
