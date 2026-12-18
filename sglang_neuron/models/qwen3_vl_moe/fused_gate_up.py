@@ -288,9 +288,11 @@ def batched_experts_t1(hidden, expert_idx, token_idx, gate_up_all, down_all, aff
     if double_row:
         coltile = False  # double_row and column tiling do not combine
         kernel_assert(H1s % 2 == 0, "fp8 double-row gate/up pairs the H tiles")
-        hq = sbm.alloc_stack((H0, H1s), dtype=gu_w[0].dtype, name="bx_hq", buffer=nl.sbuf)
-        nisa.tensor_scalar(dst=hq, data=hidden.select(dim=1, index=0), op0=nl.minimum, operand0=FP8_ACT_MAX,
-                           op1=nl.maximum, operand1=-FP8_ACT_MAX)
+        # the two rows of a double-row stationary must sit a multiple of 32 elements apart (dual-fp8 LDWEIGHTS):
+        # one H tile per 32-wide slot, the token in column 0
+        hq = sbm.alloc_stack((H0, H1s, 32), dtype=gu_w[0].dtype, name="bx_hq", buffer=nl.sbuf, align=32)
+        nisa.tensor_scalar(dst=hq.select(dim=2, index=0), data=hidden.select(dim=1, index=0), op0=nl.minimum,
+                           operand0=FP8_ACT_MAX, op1=nl.maximum, operand1=-FP8_ACT_MAX)
     NG = 4  # column tiles of 32
     if coltile:
         kernel_assert(((K + NG - 1) // NG) * W <= n, "column-tiled gate/up keeps a tile's experts in one PSUM bank")
@@ -298,7 +300,7 @@ def batched_experts_t1(hidden, expert_idx, token_idx, gate_up_all, down_all, aff
     gu_ps = [psum((dims._pmax, n), b, f"bx_gu_ps{b}") for b in range(nb)]
     h1_dim = dims.hidden_layout.get_h1_dim()
     for j in range(H1s // 2 if double_row else 0):
-        xq = hq.slice(dim=1, start=2 * j, end=2 * j + 2).expand_dim(2)  # [H0, 2, 1]
+        xq = hq.slice(dim=1, start=2 * j, end=2 * j + 2).slice(dim=2, start=0, end=1)  # [H0, 2, 1], rows 32 apart
         for k in range(K):
             w_k = gu_w[k].flatten_dims(2, 3).slice(dim=1, start=2 * j, end=2 * j + 2)  # [H0, 2, 2I]
             b, c = k // per_bank, (k % per_bank) * W
