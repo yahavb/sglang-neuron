@@ -38,6 +38,13 @@ def all_reduce_rows(group, out, rows=None):
     first rows and passes the padding rows through unreduced."""
     if rows is None or rows >= out.shape[0]:
         return neuron_collectives.all_reduce(group, out)
+    split = int(os.environ.get("QWEN3_VL_PREFILL_AR_SPLIT", "1"))
+    if split > 1:
+        # independent collectives over row chunks (multiples of 128): a chunk's reduce can run while the next
+        # chunk's producer, or the first chunk's consumer, computes
+        step = -(-rows // (128 * split)) * 128
+        parts = [neuron_collectives.all_reduce(group, out[i:min(i + step, rows)]) for i in range(0, rows, step)]
+        return torch.cat(parts + [out[rows:]], dim=0)
     return torch.cat([neuron_collectives.all_reduce(group, out[:rows]), out[rows:]], dim=0)
 
 class RMSNorm(nn.Module):
@@ -144,7 +151,15 @@ class Attention(nn.Module):
             sliding_window=None,
             sink=None,
         )
-        out = out.transpose(0, 1).reshape(tokens, -1) @ self.o_weight
+        out = out.transpose(0, 1).reshape(tokens, -1)
+        rows, split = md.get("prefill_real_rows"), int(os.environ.get("QWEN3_VL_PREFILL_AR_SPLIT", "1"))
+        if rows is not None and rows < tokens and split > 1:
+            # o_proj and the all-reduce chunk by chunk, so a chunk's collective overlaps the next chunk's matmul
+            step = -(-rows // (128 * split)) * 128
+            parts = [neuron_collectives.all_reduce(self.attn_tp_group, out[i:min(i + step, rows)] @ self.o_weight)
+                     for i in range(0, rows, step)]
+            return torch.cat(parts + [out[rows:] @ self.o_weight], dim=0)
+        out = out @ self.o_weight
         return all_reduce_rows(self.attn_tp_group, out, md.get("prefill_real_rows"))
 
     def decode(self, x, cos, sin, inputs, norm=None):
