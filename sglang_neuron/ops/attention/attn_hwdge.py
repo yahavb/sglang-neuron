@@ -115,10 +115,60 @@ def norm_dma_load():
               flush=True)
 
 
+def norm_rsqrt_engine() -> str:
+    """QWEN3_VL_MOE_NORM_RSQRT_ENGINE=v|g: the fused input norms (nkilib rmsnorm_tkg, in attention_block_tkg and
+    moe_block_tkg) take 1/sqrt(mean(x^2) + eps) as an ALU op on Vector (v) or GpSimd (g) instead of a Scalar
+    activation. The Scalar rsqrt needs its own activation table, so each of the 2 norms a layer reloads a table
+    (96 ACT_TABLE_LOADs a step at 48 layers) and the next silu/exp reloads again. Empty: off."""
+    return os.environ.get("QWEN3_VL_MOE_NORM_RSQRT_ENGINE", "")
+
+
+class _NisaRsqrt:
+    def __init__(self, nisa, nl, engine):
+        self._nisa, self._nl, self._engine, self.calls = nisa, nl, engine, 0
+
+    def __getattr__(self, name):
+        return getattr(self._nisa, name)
+
+    def activation(self, dst, op, data, bias=None, scale=1.0, **kwargs):
+        if op is not self._nl.rsqrt or kwargs:
+            return self._nisa.activation(dst, op=op, data=data, bias=bias, scale=scale, **kwargs)
+        self.calls += 1
+        nisa, nl = self._nisa, self._nl
+        # data is the PSUM sum of squares; Vector reads PSUM, GpSimd does not, so scale+eps runs on Vector into dst
+        if bias is None:
+            nisa.tensor_scalar(dst=dst, data=data, op0=nl.multiply, operand0=float(scale))
+        else:
+            nisa.tensor_scalar(dst=dst, data=data, op0=nl.multiply, operand0=float(scale), op1=nl.add, operand1=bias)
+        eng = nisa.engine.gpsimd if self._engine == "g" else nisa.engine.vector
+        nisa.tensor_scalar(dst=dst, data=dst, op0=nl.rsqrt, operand0=0.0, engine=eng)
+
+
+@contextlib.contextmanager
+def norm_rsqrt_alu():
+    import importlib
+
+    import nki.isa as nisa
+    import nki.language as nl
+
+    mod = importlib.import_module("nkilib.core.subkernels.rmsnorm_tkg")
+    orig = mod.nisa
+    proxy = _NisaRsqrt(orig, nl, norm_rsqrt_engine())
+    mod.nisa = proxy
+    try:
+        yield
+    finally:
+        mod.nisa = orig
+        print(f"KMM norm rsqrt traced: {proxy.calls} rmsnorm rsqrt -> ALU on {norm_rsqrt_engine()}", file=sys.stderr,
+              flush=True)
+
+
 def maybe():
     stack = contextlib.ExitStack()
     if norm_dma_enabled():
         stack.enter_context(norm_dma_load())
+    if norm_rsqrt_engine():
+        stack.enter_context(norm_rsqrt_alu())
     if icol_enabled():
         stack.enter_context(qkv_i_column_tiling())
     if enabled():
