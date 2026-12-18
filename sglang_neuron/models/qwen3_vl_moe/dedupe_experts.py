@@ -132,7 +132,12 @@ def dedupe_experts_tkg(
                 dge_mode=hw, oob_mode=skip, **dn_kw,
             )
 
-    acc = None if ws else [psum((Tl, n), f"dd_acc{cc}") for cc in range(NB)]
+    dn_ct = os.environ.get("QWEN3_VL_MOE_DN_COLTILE", "0") == "1" and not ws and Tl <= 32 and NB <= 4
+    if dn_ct:  # H block cc on partitions 32 * cc of one bank, computed in column tile cc
+        acc_t = psum((128, n), "dd_acc_ct")
+        acc = [acc_t[32 * cc : 32 * (cc + 1), 0:n] for cc in range(NB)]
+    else:
+        acc = None if ws else [psum((Tl, n), f"dd_acc{cc}") for cc in range(NB)]
     acc_ws = psum((H0, H1, Tl), "dd_acc_ws") if ws else None
     load(0)
     if NCH > 1:
@@ -212,6 +217,7 @@ def dedupe_experts_tkg(
                     acc[cc][0:Tl, 0:n], act_t[0:W, p * Tl : (p + 1) * Tl],
                     dn_buf[b][p].slice(dim=1, start=cc * n, end=(cc + 1) * n),
                     accumulate=not (c == 0 and p == 0),
+                    **(dict(tile_position=(0, 32 * cc), tile_size=(128, 32)) if dn_ct else {}),
                 )
         if c + 2 < NCH:
             load(c + 2)

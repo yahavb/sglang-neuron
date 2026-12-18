@@ -27,6 +27,17 @@ LOAD_SPREAD_ENV = "QWEN3_VL_MOE_LOAD_SPREAD"
 # so 4 experts' matmuls run at once; expert k lands on PSUM partition 32 * (k % 4), columns (k // 4) * 2I, and is copied
 # back to its own place in the [1, K * 2I] row. Same matmuls, same accumulation over H: the result is unchanged
 GU_COLTILE_ENV = "QWEN3_VL_MOE_GU_COLTILE"
+# batched experts: the down matmuls in 4 column tiles, tile c computing H block c (512 columns) for every expert pair:
+# each block keeps its one accumulation over the pairs, as before, and the 4 blocks share one PSUM bank (block c on
+# partition 32 * c). Same matmuls, same order: the result is unchanged
+DN_COLTILE_ENV = "QWEN3_VL_MOE_DN_COLTILE"
+
+
+def dn_coltile_kw(c):
+    """nc_matmul kwargs for H block c of the column-tiled down (none when QWEN3_VL_MOE_DN_COLTILE is off)."""
+    if os.environ.get(DN_COLTILE_ENV, "0") != "1":
+        return {}
+    return dict(tile_position=(0, 32 * c), tile_size=(128, 32))
 
 
 def fused_gate_up_load(gate_up_w, dims, sbm, name="fgu_w", dma_kw=None):
@@ -129,8 +140,14 @@ def fused_gate_up_swap(hidden, output, gate_up_w, params, dims, sbm, affinity=No
 def down_psum_banks(dims, sbm, name):
     """The [1, H_per_shard] fp32 PSUM accumulator for one token's down projection (summed over its K experts)."""
     n = dims._psum_fmax
+    nblk = (dims.H_per_shard + n - 1) // n
+    if os.environ.get(DN_COLTILE_ENV, "0") == "1":
+        kernel_assert(nblk <= 4, "column-tiled down has 4 column tiles")
+        t = nl.ndarray((dims._pmax, n), dtype=nl.float32, buffer=nl.psum, name=f"{name}_ct",
+                       address=None if sbm.is_auto_alloc() else (0, 4 * n * 4))
+        return [t[32 * c : 32 * (c + 1), 0:n] for c in range(nblk)]
     banks = []
-    for c in range((dims.H_per_shard + n - 1) // n):
+    for c in range(nblk):
         banks.append(
             nl.ndarray(
                 (dims._pmax, n),
@@ -214,7 +231,7 @@ def batched_experts_t1(hidden, expert_idx, token_idx, gate_up_all, down_all, aff
     spread = os.environ.get(LOAD_SPREAD_ENV, "0") == "1"
     sw_kw = {"dge_mode": nisa.dge_mode.swdge}  # software DGE runs on GpSimd; engine= is hwdge-only
     on_sw = [k for k in range(K) if spread and k % 3 == 2]
-    print(f"KMM batched trace: gu_coltile={int(os.environ.get(GU_COLTILE_ENV, '0') == '1')} down_load_scalar={int(bool(dn_kw))} load_spread={int(spread)} gpsimd experts={on_sw}",
+    print(f"KMM batched trace: dn_coltile={int(os.environ.get(DN_COLTILE_ENV, '0') == '1')} gu_coltile={int(os.environ.get(GU_COLTILE_ENV, '0') == '1')} down_load_scalar={int(bool(dn_kw))} load_spread={int(spread)} gpsimd experts={on_sw}",
           file=sys.stderr, flush=True)
     gu_w, dn_w = [], []
     for j in range(P):
@@ -294,5 +311,5 @@ def batched_experts_t1(hidden, expert_idx, token_idx, gate_up_all, down_all, aff
             size = min(n, Hs - c * n)
             nisa.nc_matmul(
                 acc[c][0:1, 0:size], act_t[0:W, j : j + 1], dn_w[j].slice(dim=1, start=c * n, end=c * n + size),
-                accumulate=(j > 0),
+                accumulate=(j > 0), **dn_coltile_kw(c),
             )
