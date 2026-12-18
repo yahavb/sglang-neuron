@@ -234,10 +234,14 @@ def batched_experts_t1(hidden, expert_idx, token_idx, gate_up_all, down_all, aff
     spread = os.environ.get(LOAD_SPREAD_ENV, "0") == "1"
     # QWEN3_VL_MOE_DOWN_LOAD_SYNC_EVERY=n (with DOWN_LOAD_SCALAR): every n-th expert's down load goes back to the Sync
     # queue, so Scalar (which also runs the activations) and Sync split the DMA issue work; 0 = all on Scalar
+    # QWEN3_VL_MOE_DOWN_LOAD_SYNC_T: the decode graphs (token counts, comma list) that take the split; empty = all
+    sync_t = [int(x) for x in os.environ.get("QWEN3_VL_MOE_DOWN_LOAD_SYNC_T", "").split(",") if x.strip()]
     dn_sync_every = int(os.environ.get("QWEN3_VL_MOE_DOWN_LOAD_SYNC_EVERY", "0")) or (K + 1)
+    if sync_t and getattr(dims, "T_graph", dims.T) not in sync_t:
+        dn_sync_every = K + 1
     sw_kw = {"dge_mode": nisa.dge_mode.swdge}  # software DGE runs on GpSimd; engine= is hwdge-only
     on_sw = [k for k in range(K) if spread and k % 3 == 2]
-    print(f"KMM batched trace: gu_coltile={int(os.environ.get(GU_COLTILE_ENV, '0') == '1' and getattr(dims, 'T_graph', dims.T) >= int(os.environ.get(GU_COLTILE_MIN_T_ENV, '16')))} T={getattr(dims, 'T_graph', dims.T)} down_load_scalar={int(bool(dn_kw))} load_spread={int(spread)} dn_sync_every={dn_sync_every} gpsimd experts={on_sw}",
+    print(f"KMM batched trace: gu_coltile={int(os.environ.get(GU_COLTILE_ENV, '0') == '1' and getattr(dims, 'T_graph', dims.T) >= int(os.environ.get(GU_COLTILE_MIN_T_ENV, '16')))} T={getattr(dims, 'T_graph', dims.T)} down_load_scalar={int(bool(dn_kw))} load_spread={int(spread)} dn_sync_every={dn_sync_every} T_graph={getattr(dims, "T_graph", dims.T)} gpsimd experts={on_sw}",
           file=sys.stderr, flush=True)
     gu_w, dn_w = [], []
     for j in range(P):
