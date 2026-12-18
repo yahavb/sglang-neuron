@@ -53,6 +53,7 @@ from sglang_neuron.models.qwen3_vl_moe.fused_gate_up import (
     fused_gate_up_swap,
     noswap_down_accumulate,
     noswap_down_store,
+    noswap_down_row_store,
     batched_experts_t1,
 )
 
@@ -64,6 +65,8 @@ FUSED_GATE_UP_ENV = "QWEN3_VL_MOE_FUSED_GATE_UP"
 PREFETCH_ENV = "QWEN3_VL_MOE_PREFETCH_EXPERTS"
 # QWEN3_VL_MOE_BATCHED_EXPERTS=1 (with both above): all K experts of a token in one pass (batched_experts_t1)
 BATCHED_ENV = "QWEN3_VL_MOE_BATCHED_EXPERTS"
+# 1: each token's down sum goes straight from its PSUM row to its HBM output row (no PE transposes, no transpose_store)
+ROWSTORE_ENV = "QWEN3_VL_MOE_DOWN_ROWSTORE"
 
 
 def _selective_expert_moe_tkg(
@@ -269,6 +272,9 @@ def _selective_expert_moe_tkg(
     if shard_on_T:
         memory_safe_degree = 2 if dims.H * dims.I < 3072 * 1024 else 1
 
+    rowstore = (os.environ.get(ROWSTORE_ENV, "0") == "1" and os.environ.get(DOWN_NOSWAP_ENV, "0") == "1"
+                and output.buffer != nl.sbuf and not params.transposed_out)
+    print(f"[selective_expert_fused] down_rowstore={int(rowstore)}", file=sys.stderr)
     # convert dims.T to 1 to compute output by each token
     dims.T_graph = T  # the graph's token count, for choices that depend on the decode batch (gate/up column tiles)
     dims.T = 1
@@ -485,7 +491,9 @@ def _selective_expert_moe_tkg(
 
             sbm.increment_section()
         sbm.close_scope()
-        if noswap_down:
+        if noswap_down and rowstore:
+            noswap_down_row_store(down_acc, output, global_token_idx, dims, sbm)
+        elif noswap_down:
             noswap_down_store(down_acc, output_temp[0 : dims.H0, 0 : dims.H1_shard, local_token_idx], dims, sbm)
 
     # Save output result
@@ -495,7 +503,9 @@ def _selective_expert_moe_tkg(
 
     # Store output
     output_is_sbuf = output.buffer == nl.sbuf
-    if output_is_sbuf:
+    if rowstore:
+        pass  # every token's row is already in output
+    elif output_is_sbuf:
         # Transpose output_temp [H0, H1_shard, T_per_shard] -> [H0, T, H1_shard] for SBUF output
         for h1_idx in range(dims.H1_shard):
             nisa.tensor_copy(dst=output[:, T_offset : T_offset + T_per_shard, h1_idx], src=output_temp[:, h1_idx, :])

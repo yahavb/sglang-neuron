@@ -184,6 +184,19 @@ def noswap_down_store(acc, out_view, dims, sbm):
     nisa.tensor_copy(dst=out_view, src=tp)
 
 
+def noswap_down_row_store(acc, output, token_idx, dims, sbm):
+    """[1, H_per_shard] PSUM (h = h0 * H1_shard + h1, the output's own column order) → output[token_idx, this shard's H]
+    in HBM: one copy to an SBUF row in the output dtype, then one DMA. Replaces noswap_down_store's H1_shard PE
+    transposes and the kernel's final transpose_store (which transposes the same values back to [T, H])."""
+    Hs, n = dims.H_per_shard, dims._psum_fmax
+    off = dims.H1_offset * dims.H0
+    row = sbm.alloc_stack((1, Hs), dtype=output.dtype, name="fdn_row", buffer=nl.sbuf)
+    for c in range(len(acc)):
+        size = min(n, Hs - c * n)
+        nisa.tensor_copy(dst=row.slice(dim=1, start=c * n, end=c * n + size), src=acc[c][0:1, 0:size])
+    nisa.dma_copy(dst=output[nl.ds(token_idx, 1), nl.ds(off, Hs)], src=row[0:1, 0:Hs])
+
+
 def batched_experts_t1(hidden, expert_idx, token_idx, gate_up_all, down_all, affinity, acc, params, dims, sbm):
     """All K routed experts of one token at once (T = 1, 2I <= 128, K even), summed into acc [1, H_per_shard] PSUM.
 
