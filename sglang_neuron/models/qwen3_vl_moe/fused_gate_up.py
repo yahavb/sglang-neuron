@@ -23,6 +23,10 @@ DOWN_LOAD_SCALAR_ENV = "QWEN3_VL_MOE_DOWN_LOAD_SCALAR"
 # on GpSimd, a third issue queue next to Sync (gate/up) and Scalar (down). Each dynamic-index load costs ~0.6 us of
 # serial issue (index register load, address math, trigger); 16 a token on two queues was ~9 us at TP16.
 LOAD_SPREAD_ENV = "QWEN3_VL_MOE_LOAD_SPREAD"
+# QWEN3_VL_MOE_LOAD_BALANCE=1 (batched experts, with DOWN_LOAD_SCALAR): the two hardware DGE queues share the bytes
+# evenly, expert k's gate/up on Sync and its down on Scalar for even k, the other way for odd k. With every gate/up on
+# Sync and every down on Scalar, the batch-8 decode profile (TP16) has Sync moving 706 MB a step and Scalar 302 MB.
+LOAD_BALANCE_ENV = "QWEN3_VL_MOE_LOAD_BALANCE"
 
 
 def fused_gate_up_load(gate_up_w, dims, sbm, name="fgu_w", dma_kw=None):
@@ -210,7 +214,11 @@ def batched_experts_t1(hidden, expert_idx, token_idx, gate_up_all, down_all, aff
     spread = os.environ.get(LOAD_SPREAD_ENV, "0") == "1"
     sw_kw = {"dge_mode": nisa.dge_mode.swdge}  # software DGE runs on GpSimd; engine= is hwdge-only
     on_sw = [k for k in range(K) if spread and k % 3 == 2]
-    print(f"KMM batched trace: down_load_scalar={int(bool(dn_kw))} load_spread={int(spread)} gpsimd experts={on_sw}",
+    balance = bool(dn_kw) and os.environ.get(LOAD_BALANCE_ENV, "0") == "1"
+    sync_kw = {"dge_mode": nisa.dge_mode.hwdge, "engine": nisa.engine.sync}
+    act_kw = {"dge_mode": nisa.dge_mode.hwdge, "engine": nisa.engine.scalar}
+    print(f"KMM batched trace: down_load_scalar={int(bool(dn_kw))} load_spread={int(spread)} gpsimd experts={on_sw} "
+          f"load_balance={int(bool(dn_kw) and os.environ.get(LOAD_BALANCE_ENV, '0') == '1')}",
           file=sys.stderr, flush=True)
     gu_w, dn_w = [], []
     for j in range(P):
@@ -219,13 +227,14 @@ def batched_experts_t1(hidden, expert_idx, token_idx, gate_up_all, down_all, aff
     for k in range(K):
         off_k = expert_idx.ap(pattern=[[K, 1], [1, 1]], offset=token_idx * K + k)
         sw = k in on_sw
+        gu_kw = sw_kw if sw else ((act_kw if k % 2 else sync_kw) if balance else None)
         gu_w.append(fused_gate_up_load(gate_up_all.select(dim=0, index=off_k), dims, sbm, name=f"bx_gu_{k}",
-                                       dma_kw=sw_kw if sw else None))
+                                       dma_kw=gu_kw))
         r = (k % 2) * I
         nisa.dma_copy(
             dst=dn_w[k // 2].slice(dim=0, start=r, end=r + I),
             src=down_all.select(dim=0, index=off_k).slice(dim=1, start=off, end=off + Hs),
-            **(sw_kw if sw else dict(dge_mode=nisa.dge_mode.hwdge, **dn_kw)),
+            **(sw_kw if sw else ((sync_kw if k % 2 else act_kw) if balance else dict(dge_mode=nisa.dge_mode.hwdge, **dn_kw))),
         )
 
     # gate/up: [1, K * 2I] over PSUM banks 0.. (per_bank experts a bank)
