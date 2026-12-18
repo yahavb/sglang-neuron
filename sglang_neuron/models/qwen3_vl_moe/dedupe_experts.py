@@ -92,7 +92,9 @@ def dedupe_experts_tkg(
     pres = sb((1, E), f32, "dd_pres")
     nisa.tensor_copy(dst=pres, src=pres_ps)
     u_dma = sb((1, E + 1), nl.int32, "dd_u_dma")  # distinct ids, then -1 (skipped loads), then U
-    nisa.nonzero_with_count(dst=u_dma, src=pres, index_offset=0, padding_val=-1)
+    # debug QWEN3_VL_MOE_DEDUPE_NOSKIP=1: pad with expert 0 (a real load) instead of an out-of-bounds skip
+    noskip = os.environ.get("QWEN3_VL_MOE_DEDUPE_NOSKIP", "0") == "1"
+    nisa.nonzero_with_count(dst=u_dma, src=pres, index_offset=0, padding_val=0 if noskip else -1)
     u_g = sb((1, E + 1), nl.int32, "dd_u_g")  # distinct ids, then E (the zero column), then U
     nisa.nonzero_with_count(dst=u_g, src=pres, index_offset=0, padding_val=E)
 
@@ -115,7 +117,7 @@ def dedupe_experts_tkg(
     gu_buf = [[sb((H0, H1, 2, I), wdt, f"dd_gu{b}_{j}") for j in range(CH)] for b in range(2)]
     dn_buf = [[sb((W, Hs), wdt, f"dd_dn{b}_{p}") for p in range(CH // 2)] for b in range(2)]
     dn_kw = {"engine": dn_engine} if dn_engine is not None else {}
-    skip = nisa.oob_mode.skip
+    skip = nisa.oob_mode.error if noskip else nisa.oob_mode.skip
     hw = nisa.dge_mode.hwdge
 
     def load(c):
