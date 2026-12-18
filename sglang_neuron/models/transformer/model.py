@@ -144,7 +144,12 @@ class Attention(nn.Module):
             sliding_window=None,
             sink=None,
         )
-        out = out.transpose(0, 1).reshape(tokens, -1) @ self.o_weight
+        if os.environ.get("QWEN3_VL_ATTN_OPROJ_HEADS", "0") == "1":
+            # o_proj straight from the kernel's [heads, tokens, d] output, contracting heads and d in one matmul,
+            # instead of first copying it to [tokens, heads * d]
+            out = torch.einsum("htd,hdk->tk", out, self.o_weight.view(out.shape[0], out.shape[2], -1))
+        else:
+            out = out.transpose(0, 1).reshape(tokens, -1) @ self.o_weight
         return all_reduce_rows(self.attn_tp_group, out, md.get("prefill_real_rows"))
 
     def decode(self, x, cos, sin, inputs, norm=None):
