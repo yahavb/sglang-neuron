@@ -30,6 +30,8 @@ GU_COLTILE_ENV = "QWEN3_VL_MOE_GU_COLTILE"
 # the column tiles only pay off in serving at the 16-row decode graph (12.55 vs 12.84 ms a step); at 8 rows and 1 they
 # cost a little (8.98 vs 8.92, 4.51 vs 4.44 ms), so they run only when the graph has at least this many tokens
 GU_COLTILE_MIN_T_ENV = "QWEN3_VL_MOE_GU_COLTILE_MIN_T"
+# fp8 experts (QWEN3_VL_MOE_FP8_EXPERTS): the [E, 2I] fp32 scales of the kernel being traced (selective.py sets it)
+FP8_SCALES = None
 
 
 def fused_gate_up_load(gate_up_w, dims, sbm, name="fgu_w", dma_kw=None):
@@ -215,7 +217,8 @@ def batched_experts_t1(hidden, expert_idx, token_idx, gate_up_all, down_all, aff
     H0, I, H1s, K, Hs, n = dims.H0, dims.I, dims.H1_shard, dims.K, dims.H_per_shard, dims._psum_fmax
     kernel_assert(2 * I <= dims._pmax, f"batched experts needs 2I <= {dims._pmax}, got I = {I}")
     kernel_assert(K % 2 == 0, f"batched experts stacks expert pairs, got K = {K}")
-    kernel_assert(not params.quant_params.is_quant(), "batched experts is bf16 only")
+    kernel_assert(not params.quant_params.is_quant(), "batched experts takes bf16 or fp8 (own scales) weights only")
+    scales = FP8_SCALES
     kernel_assert(params.bias_params.gate_proj_bias_tensor is None, "batched experts has no bias support")
     prefix = sbm.get_name_prefix()
     auto = sbm.is_auto_alloc()
@@ -241,7 +244,7 @@ def batched_experts_t1(hidden, expert_idx, token_idx, gate_up_all, down_all, aff
         dn_sync_every = K + 1
     sw_kw = {"dge_mode": nisa.dge_mode.swdge}  # software DGE runs on GpSimd; engine= is hwdge-only
     on_sw = [k for k in range(K) if spread and k % 3 == 2]
-    print(f"KMM batched trace: gu_coltile={int(os.environ.get(GU_COLTILE_ENV, '0') == '1' and getattr(dims, 'T_graph', dims.T) >= int(os.environ.get(GU_COLTILE_MIN_T_ENV, '16')))} T={getattr(dims, 'T_graph', dims.T)} down_load_scalar={int(bool(dn_kw))} load_spread={int(spread)} dn_sync_every={dn_sync_every} T_graph={getattr(dims, "T_graph", dims.T)} gpsimd experts={on_sw}",
+    print(f"KMM batched trace: gu_coltile={int(os.environ.get(GU_COLTILE_ENV, '0') == '1' and getattr(dims, 'T_graph', dims.T) >= int(os.environ.get(GU_COLTILE_MIN_T_ENV, '16')))} T={getattr(dims, 'T_graph', dims.T)} down_load_scalar={int(bool(dn_kw))} load_spread={int(spread)} dn_sync_every={dn_sync_every} T_graph={getattr(dims, "T_graph", dims.T)} gpsimd experts={on_sw} fp8={int(FP8_SCALES is not None)}",
           file=sys.stderr, flush=True)
     gu_w, dn_w = [], []
     for j in range(P):
@@ -258,6 +261,21 @@ def batched_experts_t1(hidden, expert_idx, token_idx, gate_up_all, down_all, aff
             src=down_all.select(dim=0, index=off_k).slice(dim=1, start=off, end=off + Hs),
             **(sw_kw if sw else dict(dge_mode=nisa.dge_mode.hwdge, **({} if k % dn_sync_every == dn_sync_every - 1 else dn_kw))),
         )
+
+    if scales is not None:
+        # fp8: each expert's [2I] scales (gate columns, up columns * down rows) into one [1, K * 2I] row
+        sc = sbm.alloc_stack((1, K * W), dtype=scales.dtype, name="bx_fp8_sc", buffer=nl.sbuf, align=4)
+        sc3 = scales.reshape((scales.shape[0], 1, W))
+        for k in range(K):
+            off_k = expert_idx.ap(pattern=[[K, 1], [1, 1]], offset=token_idx * K + k)
+            nisa.dma_copy(dst=sc[0:1, k * W : (k + 1) * W], src=sc3.select(dim=0, index=off_k),
+                          dge_mode=nisa.dge_mode.hwdge)
+
+    def gu_out(dst_lo, dst_hi, src):
+        if scales is None:
+            nisa.tensor_copy(dst=gu[0:1, dst_lo:dst_hi], src=src)
+        else:
+            nisa.tensor_tensor(dst=gu[0:1, dst_lo:dst_hi], data1=src, data2=sc[0:1, dst_lo:dst_hi], op=nl.multiply)
 
     # gate/up: [1, K * 2I] over PSUM banks 0.. (per_bank experts a bank)
     per_bank = n // W
@@ -284,11 +302,11 @@ def batched_experts_t1(hidden, expert_idx, token_idx, gate_up_all, down_all, aff
     if coltile:
         for k in range(K):
             g, c = k % NG, (k // NG) * W
-            nisa.tensor_copy(dst=gu[0:1, k * W : (k + 1) * W], src=gu_ps[0][32 * g : 32 * g + 1, c : c + W])
+            gu_out(k * W, (k + 1) * W, gu_ps[0][32 * g : 32 * g + 1, c : c + W])
     else:
         for b in range(nb):
             k0, k1 = b * per_bank, min(K, (b + 1) * per_bank)
-            nisa.tensor_copy(dst=gu[0:1, k0 * W : k1 * W], src=gu_ps[b][0:1, 0 : (k1 - k0) * W])
+            gu_out(k0 * W, k1 * W, gu_ps[b][0:1, 0 : (k1 - k0) * W])
 
     if dims.num_shards > 1:
         recv = sbm.alloc_stack((1, K * W), dtype=nl.float32, name="bx_recv", buffer=nl.sbuf, align=4)
@@ -313,7 +331,8 @@ def batched_experts_t1(hidden, expert_idx, token_idx, gate_up_all, down_all, aff
     tp = psum((W, P), 2, "bx_tp")
     for j in range(P):
         nisa.nc_transpose(dst=tp.slice(dim=1, start=j, end=j + 1), data=act[0:1, j * W : (j + 1) * W])
-    act_t = sbm.alloc_stack((W, P), dtype=down_all.dtype, name="bx_act_t", buffer=nl.sbuf)
+    act_t = sbm.alloc_stack((W, P), dtype=nl.bfloat16 if scales is not None else down_all.dtype, name="bx_act_t",
+                            buffer=nl.sbuf)
     nisa.tensor_copy(dst=act_t, src=tp)
 
     for j in range(P):

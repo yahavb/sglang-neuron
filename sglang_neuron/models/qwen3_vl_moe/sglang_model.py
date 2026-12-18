@@ -129,18 +129,48 @@ class _NormedInput(nn.Module):
         return x
 
 
+# opt-in, decode only: the routed experts read fp8 (e4m3fn) copies of their weights. gate/up: one scale per output
+# column; down: one scale per input row, folded into the up scale (the activation reaches down already row-scaled).
+# Changes the model's numbers; the bf16 weights stay for the prefill graph.
+FP8_EXPERTS_ENV = "QWEN3_VL_MOE_FP8_EXPERTS"
+FP8_MAX = 448.0
+
+
+def quantize_experts_fp8(gate_up: torch.Tensor, down: torch.Tensor):
+    """gate_up [E, H, 2, I], down [E, I, H] (bf16) -> fp8 gate_up, fp8 down, scales [E, 2 * I] fp32 laid out as the
+    kernel's [K, 2, I] gate/up row: gate column scales, then up column scale * down row scale."""
+    gu = gate_up.float()
+    s_gu = gu.abs().amax(dim=1).clamp_min(1e-12) / FP8_MAX  # [E, 2, I]
+    q_gu = (gu / s_gu.unsqueeze(1)).clamp(-FP8_MAX, FP8_MAX).to(torch.float8_e4m3fn)
+    dn = down.float()
+    s_dn = dn.abs().amax(dim=2).clamp_min(1e-12) / FP8_MAX  # [E, I]
+    q_dn = (dn / s_dn.unsqueeze(2)).clamp(-FP8_MAX, FP8_MAX).to(torch.float8_e4m3fn)
+    scales = torch.stack([s_gu[:, 0], s_gu[:, 1] * s_dn], dim=1).reshape(gu.shape[0], -1).contiguous()
+    return q_gu, q_dn, scales
+
+
 class FusedBlockMoE(FusedExpertsMoE):
     """Decode only: the layer's post-attention norm, router and routed experts in one kernel."""
 
     norm: _NormedInput = None
 
+    def quantize_fp8(self, device):
+        q_gu, q_dn, scales = quantize_experts_fp8(self.gate_up_weight.detach().to("cpu"),
+                                                  self.down_weight.detach().to("cpu"))
+        self.register_buffer("gate_up_fp8", q_gu.to(device), persistent=False)
+        self.register_buffer("down_fp8", q_dn.to(device), persistent=False)
+        self.register_buffer("fp8_scales", scales.to(device), persistent=False)
+
     def forward(self, x, real=None):
         from sglang_neuron.models.qwen3_vl_moe import selective
         from sglang_neuron.parallel import collectives as neuron_collectives
 
+        fp8 = getattr(self, "fp8_scales", None) is not None
         out = selective.fused_moe_block(x, gamma=self.norm.weight, eps=self.norm.eps, router_weight_t=self.router_weight,
-                                        gate_up=self.gate_up_weight, down=self.down_weight, top_k=self.top_k,
-                                        norm_topk_prob=self.norm_topk_prob)
+                                        gate_up=self.gate_up_fp8 if fp8 else self.gate_up_weight,
+                                        down=self.down_fp8 if fp8 else self.down_weight, top_k=self.top_k,
+                                        norm_topk_prob=self.norm_topk_prob,
+                                        fp8_scales=self.fp8_scales if fp8 else None)
         return neuron_collectives.all_reduce(self.attn_tp_group, out)
 
 
@@ -172,6 +202,21 @@ class Qwen3VLMoeForConditionalGeneration(Qwen3MoeForCausalLM):
         if not getattr(config, "language_model_only", False):
             raise ValueError(f"{ARCHITECTURE} on Neuron serves text only: launch with --language-model-only")
         super().__init__(decoder_config(config), quant_config, prefix, **kwargs)
+
+    def load_weights(self, weights):
+        super().load_weights(weights)
+        if os.environ.get(FP8_EXPERTS_ENV, "0") != "1":
+            return
+        n = 0
+        for graph in self.model_graphs.values():
+            for module in graph.modules():
+                if isinstance(module, FusedBlockMoE):
+                    module.quantize_fp8(module.gate_up_weight.device)
+                    n += 1
+        import logging
+        logging.getLogger(__name__).info("%s: fp8 expert weights for %d decode MoE layers", self.name, n)
+        if not n:
+            raise ValueError(f"{FP8_EXPERTS_ENV}=1 needs the fused decode MoE ({FUSED_ENV}=1)")
 
     def build_graph(self, phase: str, config) -> nn.Module:
         return Qwen3VLMoeTextGraph(*qwen3_moe_config(config), phase)
