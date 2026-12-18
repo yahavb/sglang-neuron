@@ -120,7 +120,13 @@ def dedupe_experts_tkg(
     skip = nisa.oob_mode.error if noskip else nisa.oob_mode.skip
     hw = nisa.dge_mode.hwdge
 
+    # debug QWEN3_VL_MOE_DEDUPE_STAGE (crash bisect, wrong outputs below "full"): "slots" builds the slot lists but
+    # issues no weight loads; "loads" adds the skipped loads but not the padded-slot mask; "full" (default) is everything
+    stage = os.environ.get("QWEN3_VL_MOE_DEDUPE_STAGE", "full")
+
     def load(c):
+        if stage == "slots":
+            return
         b = c % 2
         for j in range(CH):
             off = u_dma.ap(pattern=[[E + 1, 1], [1, 1]], offset=c * CH + j)
@@ -185,10 +191,11 @@ def dedupe_experts_tkg(
                 j0, j1 = q * per_bank, min(CH, (q + 1) * per_bank)
                 nisa.tensor_copy(dst=gu[0:Tl, j0 * W : j1 * W], src=gu_ps[q][0:Tl, 0 : (j1 - j0) * W])
         # padded slots: 0 written over whatever their stale weights gave (a select: 0 * NaN would be NaN)
-        nisa.tensor_copy_predicated(
-            dst=gu.reshape_dim(dim=1, shape=(CH, W)), src=0.0,
-            predicate=pad.ap(pattern=[[S, Tl], [1, CH], [0, W]], offset=c * CH),
-        )
+        if stage == "full":
+            nisa.tensor_copy_predicated(
+                dst=gu.reshape_dim(dim=1, shape=(CH, W)), src=0.0,
+                predicate=pad.ap(pattern=[[S, Tl], [1, CH], [0, W]], offset=c * CH),
+            )
         g4 = gu.reshape_dim(dim=1, shape=(CH, 2, I))
         gate_v, up_v = g4.select(dim=2, index=0), g4.select(dim=2, index=1)  # [Tl, CH, I]
         _clamp_lower_upper_limit(gate_v, gate_clamp[0], gate_clamp[1])
