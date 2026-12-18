@@ -167,6 +167,11 @@ class NeuronMHATokenToKVPool(KVCache):
             return
         tgt, src = tgt[moved], src[moved]
         logger.info("[neuron] verify: moving %d accepted tokens' KV", int(tgt.numel()))
+        # one shape for every move (eager device ops compile per shape): padded with slot 0 onto itself (the reserved
+        # page's slot, which no request reads)
+        width = max(64, int(tgt.numel()))
+        tgt = torch.cat([tgt, torch.zeros(width - tgt.numel(), dtype=torch.int64)])
+        src = torch.cat([src, torch.zeros(width - src.numel(), dtype=torch.int64)])
         page = self.page_size
         for buffers in (self.k_buffer, self.v_buffer):
             for buf in buffers:

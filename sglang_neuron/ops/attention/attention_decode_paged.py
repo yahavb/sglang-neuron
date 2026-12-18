@@ -36,11 +36,10 @@ class PagedDecodeInputs:
 
 
 def paged_verify_inputs(block_table: Tensor, slots: Tensor, positions: Tensor, *, kv_heads: int, q_heads: int,
-                        page: int, s: int) -> PagedDecodeInputs:
+                        page: int, s: int, tree: Tensor) -> PagedDecodeInputs:
     """A verify step's kernel inputs: ``s`` query tokens per request over the graph's token rows (row t of request
     t // s, each with its request's table, its own slot and position). The prior is the request's keys below its first
-    position; the active tokens attend each other by the draft tree's chain rule (speculative/ngram_verify): row r
-    sees row c iff c == r or (c < r and c's position is smaller)."""
+    position; the active tokens attend each other by the draft tree, ``tree`` [B, s, s] (row r attends row c)."""
     rows, blocks = block_table.shape
     b = rows // s
     heads = torch.arange(kv_heads, device=block_table.device, dtype=torch.int64)
@@ -54,12 +53,8 @@ def paged_verify_inputs(block_table: Tensor, slots: Tensor, positions: Tensor, *
     update = ((slots // page)[:, None] * kv_heads + heads[None, :]) * page + (slots % page)[:, None]  # [rows, kv]
     update = update.reshape(b, s, kv_heads)
     update = update.permute(0, 2, 1).contiguous() if kv_heads > 1 else update[:, :, 0]
-    idx = torch.arange(s, device=block_table.device)
-    earlier = idx[None, :] < idx[:, None]
-    shallower = by_row[:, None, :] < by_row[:, :, None]
-    mask = (earlier[None] & shallower) | torch.eye(s, dtype=torch.bool, device=block_table.device)[None]  # [b, r, c]
     # the kernel's active mask is [key, b, q_heads, query]
-    active = mask.permute(2, 0, 1)[:, :, None, :].expand(s, b, q_heads, s).to(torch.uint8).contiguous()
+    active = tree.to(torch.uint8).permute(2, 0, 1)[:, :, None, :].expand(s, b, q_heads, s).contiguous()
     return PagedDecodeInputs(
         table=table,
         update_idx=update.to(torch.int32),

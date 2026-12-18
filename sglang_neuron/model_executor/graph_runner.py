@@ -862,7 +862,7 @@ class NeuronModelRuntime:
             positions=torch.full((bs,), seq_len - 1, dtype=torch.long),
             cached_seq_len=0,
         )
-        out = self.build_model_inputs(md, token_ids=torch.ones(bs, dtype=torch.int32), bucket=bs, context=context)
+        out = self.build_model_inputs(md, token_ids=torch.ones(bs, dtype=torch.int32), bucket=bucket, context=context)
         if getattr(self, "pp_active", False):
             # a decode stage's boundary stand-ins, in the served order (after the step's own inputs): zeros in, and slots
             # of the seam's shape out
@@ -1160,6 +1160,18 @@ class NeuronModelRuntime:
             "max_blocks_per_seq": block_table.shape[1],
             "decode_token_threshold": 1, "cached_seq_len": cached_t, "kv_segment_size": kv_segment,
         }
+        rows_per_seq = 1 if md.is_prefill else self._decode_rows_per_seq()
+        if rows_per_seq > 1:
+            # a verify graph's draft trees, [bucket, S, S] uint8: a padding request (and a warm-up) attends itself only
+            from sglang_neuron.speculative import ngram_verify
+
+            tree = torch.eye(rows_per_seq, dtype=torch.uint8).repeat(B // rows_per_seq, 1, 1)
+            if md.tree_mask is not None:
+                tree[: md.tree_mask.shape[0]] = md.tree_mask.to(torch.uint8)
+            elif n:
+                tree[: n // rows_per_seq] = ngram_verify.chain_rule_mask(
+                    positions[:n].reshape(-1, rows_per_seq)).to(torch.uint8)
+            full_md["spec_tree_mask"] = upload(tree, dev)
         if md.is_prefill and getattr(self, "_moe_static_blocks", None) is not None:
             # the prefill block ladder's rung (a trace-time int: its own graph)
             full_md["moe_static_blocks"] = self._moe_static_blocks

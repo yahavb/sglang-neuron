@@ -36,6 +36,8 @@ class NeuronForwardMetadata:
     seq_lens: torch.Tensor  # [bs] int64 (CPU) total lens (prefix + new)
     positions: torch.Tensor  # [num_tokens] int64 (CPU)
     cached_seq_len: int = 0  # the prefill request's radix-cache prefix length (SGLang's extend_prefix_lens)
+    # a verify's draft tree, [bs, S, S] bool (row r attends row c), None for any other step
+    tree_mask: torch.Tensor = None
 
 
 class NeuronAttnBackend(AttentionBackend):
@@ -117,7 +119,7 @@ class NeuronAttnBackend(AttentionBackend):
         """A verify (SGLang's TARGET_VERIFY: k + 1 draft tokens per request) as decode metadata over its token rows:
         row t of request i = t // S keeps the request's block table, its own position and slot. The decode graphs
         run S query tokens per request (speculative/ngram_verify), the request's prior from the cache below its first
-        position and the active tokens by the tree's chain rule."""
+        position and the active tokens by the draft tree's mask."""
         from sglang_neuron.speculative import ngram_verify
 
         s = ngram_verify.verify_tokens()
@@ -127,13 +129,13 @@ class NeuronAttnBackend(AttentionBackend):
                                f"on decode graphs built for {ngram_verify.ENV}={s}")
         if self.dcp is not None:
             raise RuntimeError("a verify under DCP is not served")
-        ngram_verify.check_tree(getattr(fb.spec_info, "custom_mask", None), positions, bs, s)
+        tree = ngram_verify.tree_mask(getattr(fb.spec_info, "custom_mask", None), positions, bs, s)
         ends = seq_lens + s
         table = self._block_table(req_pool_indices, ends, bs)
         return NeuronForwardMetadata(
             is_prefill=False, batch_size=bs * s, num_tokens=bs * s,
             block_table=table.repeat_interleave(s, dim=0), slot_mapping=out_cache_loc,
-            seq_lens=ends.repeat_interleave(s), positions=positions,
+            seq_lens=ends.repeat_interleave(s), positions=positions, tree_mask=tree,
         )
 
     def _block_table(self, req_pool_indices: torch.Tensor, seq_lens: torch.Tensor, bs: int) -> torch.Tensor:

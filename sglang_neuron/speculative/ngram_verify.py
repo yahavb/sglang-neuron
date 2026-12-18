@@ -16,10 +16,9 @@ SGLang's NGRAMWorker drafts (its host n-gram corpus), verifies and accepts; the 
   fill_front_out_cache_loc_func and fill_accept_out_cache_loc_func (assign_extend_cache_locs has a seam:
   Platform.get_speculative_cache_locs_fn).
 
-Served: --speculative-algorithm NGRAM --speculative-num-draft-tokens <k + 1> --speculative-ngram-max-bfs-breadth 1
---disable-overlap-schedule, greedy requests. The draft tree must be a chain whose padding rows hang off the root
-(what the corpus builds at breadth 1), so a verify row's ancestors are the earlier rows at smaller depth; the verify's
-metadata refuses any other tree."""
+Served: --speculative-algorithm NGRAM --speculative-num-draft-tokens <k + 1> --disable-overlap-schedule, greedy
+requests. Any draft tree: the graphs take its mask as the active tokens' mask, and an accepted row off the front of its
+window moves its KV (NeuronMHATokenToKVPool.move_kv_cache)."""
 
 from __future__ import annotations
 
@@ -60,9 +59,6 @@ def launch_problems(server_args) -> list:
     given = getattr(server_args, "speculative_num_draft_tokens", None)
     if given is not None and int(given) != s:
         problems.append(f"--speculative-num-draft-tokens {given} (the verify graphs run {ENV}={s})")
-    breadth = getattr(server_args, "speculative_ngram_max_bfs_breadth", None)
-    if breadth is not None and int(breadth) != 1:
-        problems.append(f"--speculative-ngram-max-bfs-breadth {breadth} (the verify attends a chain: set 1)")
     if not getattr(server_args, "disable_overlap_schedule", False):
         problems.append("the overlap schedule (the verify reads its target tokens on the host: "
                         "--disable-overlap-schedule)")
@@ -198,15 +194,15 @@ def chain_rule_mask(positions_by_row: torch.Tensor) -> torch.Tensor:
     return (earlier[None] & shallower) | torch.eye(s, dtype=torch.bool, device=positions_by_row.device)[None]
 
 
-def check_tree(custom_mask, positions: torch.Tensor, bs: int, s: int) -> None:
-    """Refuse a draft tree the graphs' active mask does not attend exactly (check_tree's chain rule)."""
-    if custom_mask is None or custom_mask.numel() != bs * s * s:
-        return
-    want = chain_rule_mask(positions.reshape(bs, s).long())
-    got = custom_mask.reshape(bs, s, s).to(torch.bool)
-    if not torch.equal(want, got):
-        raise RuntimeError(f"{ENV}: a draft tree the verify graphs do not attend (each row must attend exactly the "
-                           "earlier rows at smaller depth: launch with --speculative-ngram-max-bfs-breadth 1)")
+def tree_mask(custom_mask, positions: torch.Tensor, bs: int, s: int) -> torch.Tensor:
+    """[bs, S, S] bool: the verify's draft tree as the corpus built it (row r attends row c), which the graphs take
+    as the active tokens' mask; a verify without one attends by the chain rule."""
+    if custom_mask is None:
+        return chain_rule_mask(positions.reshape(bs, s).long())
+    if custom_mask.numel() != bs * s * s:
+        raise RuntimeError(f"{ENV}: a verify tree mask of {custom_mask.numel()} entries for {bs} requests of {s} "
+                           "tokens (the corpus's own [bs * S * S] mask is expected)")
+    return custom_mask.reshape(bs, s, s).to(torch.bool)
 
 
 # --- registration ----------------------------------------------------------------------------------------------------

@@ -273,7 +273,7 @@ class TransformerForCausalLM(nn.Module):
                                      f"{ngram_verify.ENV}={verify}: the decode buckets count tokens, a multiple of it")
                 inputs = paged_verify_inputs(first["block_table_tensor"], first["slot_mapping"], positions,
                                              kv_heads=attn.num_kv_heads, q_heads=attn.num_heads,
-                                             page=first["block_size"], s=verify)
+                                             page=first["block_size"], s=verify, tree=first["spec_tree_mask"])
             else:
                 inputs = paged_decode_inputs(first["block_table_tensor"], first["slot_mapping"], positions,
                                              kv_heads=attn.num_kv_heads, q_heads=attn.num_heads,
