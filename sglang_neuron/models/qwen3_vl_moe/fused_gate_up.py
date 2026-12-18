@@ -191,8 +191,8 @@ def noswap_down_row_store(acc, output, token_idx, dims, sbm):
     Hs, n = dims.H_per_shard, dims._psum_fmax
     off = dims.H1_offset * dims.H0
     row = sbm.alloc_stack((1, Hs), dtype=output.dtype, name="fdn_row", buffer=nl.sbuf)
-    # QWEN3_VL_MOE_DOWN_ROWSTORE_ENGINES: the engines that take turns on the PSUM chunks (v = Vector, s = Scalar)
-    engs = {"v": nisa.vector_engine, "s": nisa.scalar_engine}
+    # QWEN3_VL_MOE_DOWN_ROWSTORE_ENGINES: the engines that take turns on the PSUM chunks (v = Vector, s = Scalar, g = GpSimd)
+    engs = {"v": nisa.vector_engine, "s": nisa.scalar_engine, "g": nisa.gpsimd_engine}
     order = [engs[e] for e in os.environ.get("QWEN3_VL_MOE_DOWN_ROWSTORE_ENGINES", "v")]
     for c in range(len(acc)):
         size = min(n, Hs - c * n)
