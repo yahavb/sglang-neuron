@@ -23,6 +23,10 @@ DOWN_LOAD_SCALAR_ENV = "QWEN3_VL_MOE_DOWN_LOAD_SCALAR"
 # on GpSimd, a third issue queue next to Sync (gate/up) and Scalar (down). Each dynamic-index load costs ~0.6 us of
 # serial issue (index register load, address math, trigger); 16 a token on two queues was ~9 us at TP16.
 LOAD_SPREAD_ENV = "QWEN3_VL_MOE_LOAD_SPREAD"
+# batched experts: run the gate/up matmuls (1-column stationary) in Tensor Engine column tiling, 4 x 32-column tiles,
+# so 4 experts' matmuls run at once; expert k lands on PSUM partition 32 * (k % 4), columns (k // 4) * 2I, and is copied
+# back to its own place in the [1, K * 2I] row. Same matmuls, same accumulation over H: the result is unchanged
+GU_COLTILE_ENV = "QWEN3_VL_MOE_GU_COLTILE"
 
 
 def fused_gate_up_load(gate_up_w, dims, sbm, name="fgu_w", dma_kw=None):
@@ -210,7 +214,7 @@ def batched_experts_t1(hidden, expert_idx, token_idx, gate_up_all, down_all, aff
     spread = os.environ.get(LOAD_SPREAD_ENV, "0") == "1"
     sw_kw = {"dge_mode": nisa.dge_mode.swdge}  # software DGE runs on GpSimd; engine= is hwdge-only
     on_sw = [k for k in range(K) if spread and k % 3 == 2]
-    print(f"KMM batched trace: down_load_scalar={int(bool(dn_kw))} load_spread={int(spread)} gpsimd experts={on_sw}",
+    print(f"KMM batched trace: gu_coltile={int(os.environ.get(GU_COLTILE_ENV, '0') == '1')} down_load_scalar={int(bool(dn_kw))} load_spread={int(spread)} gpsimd experts={on_sw}",
           file=sys.stderr, flush=True)
     gu_w, dn_w = [], []
     for j in range(P):
@@ -231,19 +235,33 @@ def batched_experts_t1(hidden, expert_idx, token_idx, gate_up_all, down_all, aff
     # gate/up: [1, K * 2I] over PSUM banks 0.. (per_bank experts a bank)
     per_bank = n // W
     nb = (K + per_bank - 1) // per_bank
+    coltile = os.environ.get(GU_COLTILE_ENV, "0") == "1"
+    NG = 4  # column tiles of 32
+    if coltile:
+        kernel_assert(((K + NG - 1) // NG) * W <= n, "column-tiled gate/up keeps a tile's experts in one PSUM bank")
+        nb = 1
     gu_ps = [psum((dims._pmax, n), b, f"bx_gu_ps{b}") for b in range(nb)]
     h1_dim = dims.hidden_layout.get_h1_dim()
     for h1 in range(H1s):
         x = hidden.select(dim=h1_dim, index=h1)  # [H0, 1]
         for k in range(K):
-            b, c = k // per_bank, (k % per_bank) * W
-            nisa.nc_matmul(
-                gu_ps[b][0:1, c : c + W], x, gu_w[k].flatten_dims(2, 3).select(dim=1, index=h1), accumulate=(h1 > 0)
-            )
+            w_k = gu_w[k].flatten_dims(2, 3).select(dim=1, index=h1)
+            if coltile:
+                g, c = k % NG, (k // NG) * W
+                nisa.nc_matmul(gu_ps[0][32 * g : 32 * g + 1, c : c + W], x, w_k, accumulate=(h1 > 0),
+                               tile_position=(0, 32 * g), tile_size=(dims._pmax, 32))
+            else:
+                b, c = k // per_bank, (k % per_bank) * W
+                nisa.nc_matmul(gu_ps[b][0:1, c : c + W], x, w_k, accumulate=(h1 > 0))
     gu = sbm.alloc_stack((1, K * W), dtype=nl.float32, name="bx_gu", buffer=nl.sbuf, align=4)
-    for b in range(nb):
-        k0, k1 = b * per_bank, min(K, (b + 1) * per_bank)
-        nisa.tensor_copy(dst=gu[0:1, k0 * W : k1 * W], src=gu_ps[b][0:1, 0 : (k1 - k0) * W])
+    if coltile:
+        for k in range(K):
+            g, c = k % NG, (k // NG) * W
+            nisa.tensor_copy(dst=gu[0:1, k * W : (k + 1) * W], src=gu_ps[0][32 * g : 32 * g + 1, c : c + W])
+    else:
+        for b in range(nb):
+            k0, k1 = b * per_bank, min(K, (b + 1) * per_bank)
+            nisa.tensor_copy(dst=gu[0:1, k0 * W : k1 * W], src=gu_ps[b][0:1, 0 : (k1 - k0) * W])
 
     if dims.num_shards > 1:
         recv = sbm.alloc_stack((1, K * W), dtype=nl.float32, name="bx_recv", buffer=nl.sbuf, align=4)
