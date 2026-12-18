@@ -261,9 +261,6 @@ class TransformerForCausalLM(nn.Module):
             halves_t = [int(v) for v in os.environ.get("QWEN3_VL_MOE_DECODE_HALVES", "").split(",") if v.strip()]
             rows = hidden.shape[0]
             if rows in halves_t and rows % 2 == 0:
-                import sys
-
-                print(f"[transformer] decode halves: {rows} rows -> 2 x {rows // 2}", file=sys.stderr, flush=True)
                 parts = [slice(0, rows // 2), slice(rows // 2, rows)]
                 part_in = [type(inputs)(table=inputs.table[s], update_idx=inputs.update_idx[s], pos_ids=inputs.pos_ids[s],
                                         active_mask=inputs.active_mask[:, s], max_context=inputs.max_context)
