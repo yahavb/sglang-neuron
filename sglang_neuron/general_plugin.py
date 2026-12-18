@@ -407,6 +407,10 @@ def _register() -> None:
     from sglang_neuron.sglang_patches import spec_v2_host_alloc
 
     spec_v2_host_alloc.register(HookRegistry, HookType.REPLACE)
+    # SGLang's NGRAM worker on the decode graphs (SGLANG_NEURON_SPEC_VERIFY_TOKENS): host forms of its device ops
+    from sglang_neuron.speculative import ngram_verify
+
+    ngram_verify.register(HookRegistry, HookType.REPLACE)
     from sglang_neuron import sampling
 
     # device drawing modes only; SGLang's own sampler seeds a batch only under --enable-deterministic-inference

@@ -66,7 +66,11 @@ def install() -> None:
     torch-neuronx's ``Executor.__call__`` calls ``execute_compiled_graph`` by module attribute; a build that bound it
     at import would never run the wrapper, and a graph would read its inputs before their uploads landed, so the
     executor's call protocol is checked against the pinned source first (backend/executor_cache), and another source
-    is refused."""
+    is refused. SGLANG_NEURON_CPU_MODE submits no graph to a device: nothing to wrap."""
+    from sglang_neuron.backend import envs as backend_envs
+
+    if backend_envs.SGLANG_NEURON_CPU_MODE:
+        return
     import torch_neuronx
 
     if getattr(torch_neuronx._C.execute_compiled_graph, "_sgn_submit", False):

@@ -35,6 +35,40 @@ class PagedDecodeInputs:
     max_context: Tensor
 
 
+def paged_verify_inputs(block_table: Tensor, slots: Tensor, positions: Tensor, *, kv_heads: int, q_heads: int,
+                        page: int, s: int) -> PagedDecodeInputs:
+    """A verify step's kernel inputs: ``s`` query tokens per request over the graph's token rows (row t of request
+    t // s, each with its request's table, its own slot and position). The prior is the request's keys below its first
+    position; the active tokens attend each other by the draft tree's chain rule (speculative/ngram_verify): row r
+    sees row c iff c == r or (c < r and c's position is smaller)."""
+    rows, blocks = block_table.shape
+    b = rows // s
+    heads = torch.arange(kv_heads, device=block_table.device, dtype=torch.int64)
+    pages = block_table.reshape(b, s, blocks)[:, 0].to(torch.int64)
+    folded = pages[:, None, :] * kv_heads + heads[None, :, None]
+    starts = torch.arange(blocks, device=block_table.device, dtype=torch.int64) * page
+    by_row = positions.to(torch.int64).reshape(b, s)
+    prior = starts[None, None, :] < by_row[:, :1, None]
+    table = torch.where(prior, folded, torch.full_like(folded, -1)).to(torch.int32)
+    slots = torch.clamp(slots.to(torch.int64), min=0)
+    update = ((slots // page)[:, None] * kv_heads + heads[None, :]) * page + (slots % page)[:, None]  # [rows, kv]
+    update = update.reshape(b, s, kv_heads)
+    update = update.permute(0, 2, 1).contiguous() if kv_heads > 1 else update[:, :, 0]
+    idx = torch.arange(s, device=block_table.device)
+    earlier = idx[None, :] < idx[:, None]
+    shallower = by_row[:, None, :] < by_row[:, :, None]
+    mask = (earlier[None] & shallower) | torch.eye(s, dtype=torch.bool, device=block_table.device)[None]  # [b, r, c]
+    # the kernel's active mask is [key, b, q_heads, query]
+    active = mask.permute(2, 0, 1)[:, :, None, :].expand(s, b, q_heads, s).to(torch.uint8).contiguous()
+    return PagedDecodeInputs(
+        table=table,
+        update_idx=update.to(torch.int32),
+        pos_ids=by_row.to(torch.float32),
+        active_mask=active,
+        max_context=(positions.max() + 1).to(torch.int32).reshape(1),
+    )
+
+
 def paged_decode_inputs(block_table: Tensor, slots: Tensor, positions: Tensor, *, kv_heads: int, q_heads: int,
                         page: int) -> PagedDecodeInputs:
     """The kernel inputs of a decode step from the runtime's metadata: ``block_table`` [B, blocks] int32 (-1 past a
@@ -143,6 +177,8 @@ def attention_decode_paged(x: Tensor, *, w_qkv: Tensor, bias_qkv: Tensor | None,
         else:
             args.update(rms_gamma=rms_gamma, rms_eps=rms_eps)
     if not can_run_kernel(x):
+        if x.shape[1] > 1:
+            return _torch_attention_verify_paged(x, **args)
         return _torch_attention_decode_paged(x, **args)
     out, _, _ = wrap_nki(_attention_block_tkg)[get_logical_nc_config()](x, **args)
     return out
@@ -197,3 +233,53 @@ def _torch_attention_decode_paged(x, *, W_qkv, bias_qkv, q_norm, k_norm, norm_ep
     K_cache.view(-1, d).index_copy_(0, index, k.reshape(-1, d).to(K_cache.dtype))
     V_cache.view(-1, d).index_copy_(0, index, v.reshape(-1, d).to(V_cache.dtype))
     return out.reshape(rows, q_heads * d) @ W_out
+
+
+def _torch_attention_verify_paged(x, *, W_qkv, bias_qkv, q_norm, k_norm, norm_eps, cos, sin, active_blocks_table,
+                                  K_cache, V_cache, attention_mask, kv_cache_update_idx, pos_ids, max_context_len,
+                                  softmax_scale, W_out) -> Tensor:
+    """The kernel's result for x [B, S, H]: each request's prior keys below its first position (pos_ids[:, 0]) and
+    its S active tokens under ``attention_mask`` [S(key), B, q_heads, S(query)]; writes the S tokens' K/V. Returns
+    [B * S, q_heads * d] @ W_out."""
+    del max_context_len
+    b, s, _ = x.shape
+    pages, kv_heads, page, d = K_cache.shape
+    q_heads = W_out.shape[0] // d
+    group = q_heads // kv_heads
+    qkv = x.reshape(b * s, -1) @ W_qkv
+    if bias_qkv is not None:
+        qkv = qkv + bias_qkv.reshape(-1)
+    q = qkv[:, :q_heads * d].view(b, s, q_heads, d)
+    k = qkv[:, q_heads * d:(q_heads + kv_heads) * d].view(b, s, kv_heads, d)
+    v = qkv[:, (q_heads + kv_heads) * d:].view(b, s, kv_heads, d)
+    if q_norm is not None:
+        q, k = _rms(q, q_norm, norm_eps), _rms(k, k_norm, norm_eps)
+    c = cos.permute(1, 2, 0).reshape(b, s, 1, d // 2).repeat(1, 1, 1, 2).to(x.dtype)
+    sn = sin.permute(1, 2, 0).reshape(b, s, 1, d // 2).repeat(1, 1, 1, 2).to(x.dtype)
+
+    def rope(t):
+        return t * c + torch.cat((-t[..., d // 2:], t[..., :d // 2]), dim=-1) * sn
+
+    q, k = rope(q), rope(k)
+    table = active_blocks_table.long()                                         # [B, kv, blocks]
+    blocks = table.shape[-1]
+    keys = K_cache.reshape(pages * kv_heads, page, d)[table.clamp(min=0)].reshape(b, kv_heads, blocks * page, d)
+    values = V_cache.reshape(pages * kv_heads, page, d)[table.clamp(min=0)].reshape(b, kv_heads, blocks * page, d)
+    key_pos = torch.arange(blocks * page, device=x.device)
+    prior = (table.repeat_interleave(page, dim=-1) >= 0) & (key_pos[None, None, :] < pos_ids[:, :1, None])
+    prior = prior[:, :, None, :].expand(b, kv_heads, s, blocks * page)        # [B, kv, query, key]
+    active = attention_mask[:, :, 0, :].permute(1, 2, 0).bool()                # [B, query, key]
+    active = active[:, None].expand(b, kv_heads, s, s)
+    keys = torch.cat([keys.to(x.dtype), k.permute(0, 2, 1, 3)], dim=2)        # [B, kv, prior + S, d]
+    values = torch.cat([values.to(x.dtype), v.permute(0, 2, 1, 3)], dim=2)
+    visible = torch.cat([prior, active], dim=-1)                               # [B, kv, S, prior + S]
+    qh = q.permute(0, 2, 1, 3).reshape(b, kv_heads, group, s, d)
+    scores = torch.einsum("bhgqd,bhkd->bhgqk", qh.float(), keys.float()) * softmax_scale
+    scores = scores.masked_fill(~visible[:, :, None], float("-inf"))
+    out = torch.einsum("bhgqk,bhkd->bhgqd", torch.softmax(scores, dim=-1), values.float()).to(x.dtype)
+    out = out.reshape(b, q_heads, s, d).permute(0, 2, 1, 3).reshape(b * s, q_heads * d)
+    index = (kv_cache_update_idx.reshape(b, kv_heads, s) if kv_heads > 1
+             else kv_cache_update_idx.reshape(b, 1, s)).permute(0, 2, 1).reshape(-1).long()
+    K_cache.view(-1, d).index_copy_(0, index, k.reshape(-1, d).to(K_cache.dtype))
+    V_cache.view(-1, d).index_copy_(0, index, v.reshape(-1, d).to(V_cache.dtype))
+    return out @ W_out

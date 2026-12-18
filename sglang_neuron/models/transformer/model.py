@@ -20,7 +20,8 @@ from sglang_neuron.layers.embedding import VocabDimShardedEmbedding
 from sglang_neuron.mem_cache.kv_cache import KVSpec, LayerSpec
 from sglang_neuron.models.transformer import weights
 from sglang_neuron.models.transformer.config import DTYPE, TransformerConfig
-from sglang_neuron.ops.attention.attention_decode_paged import attention_decode_paged, paged_decode_inputs
+from sglang_neuron.ops.attention.attention_decode_paged import (attention_decode_paged, paged_decode_inputs,
+                                                                paged_verify_inputs)
 from sglang_neuron.ops.attention.qkv_paged import qkv_paged
 from sglang_neuron.parallel import collectives as neuron_collectives
 from sglang_neuron.parallel import groups
@@ -149,8 +150,10 @@ class Attention(nn.Module):
 
     def decode(self, x, cos, sin, inputs, norm=None):
         """``norm``: the layer's input RMSNorm, applied by the kernel to the raw ``x`` (else ``x`` is already normed)."""
+        rows = x.shape[0]
+        s = inputs.pos_ids.shape[1]  # query tokens per request (1, or a verify's k + 1)
         out = attention_decode_paged(
-            x.unsqueeze(1),
+            x.reshape(rows // s, s, x.shape[-1]),
             rms_gamma=None if norm is None else norm.weight.reshape(1, -1),
             rms_eps=None if norm is None else norm.eps,
             w_qkv=self.qkv_weight,
@@ -158,9 +161,9 @@ class Attention(nn.Module):
             q_norm=None if self.q_norm is None else self.q_norm.weight.unsqueeze(0),
             k_norm=None if self.k_norm is None else self.k_norm.weight.unsqueeze(0),
             norm_eps=self.norm_eps,
-            # [B, d / 2] -> the kernel's [d / 2, B, 1]
-            cos=cos.t().unsqueeze(-1).contiguous(),
-            sin=sin.t().unsqueeze(-1).contiguous(),
+            # [B * S, d / 2] -> the kernel's [d / 2, B, S]
+            cos=cos.t().reshape(-1, rows // s, s).contiguous(),
+            sin=sin.t().reshape(-1, rows // s, s).contiguous(),
             k_cache=self.k_cache,
             v_cache=self.v_cache,
             inputs=inputs,
@@ -260,9 +263,21 @@ class TransformerForCausalLM(nn.Module):
         first = attn_metadata[self.layers[0].self_attn.name]
         if self.phase == "decode":
             attn = self.layers[0].self_attn
-            inputs = paged_decode_inputs(first["block_table_tensor"], first["slot_mapping"], positions,
-                                         kv_heads=attn.num_kv_heads, q_heads=attn.num_heads,
-                                         page=first["block_size"])
+            from sglang_neuron.speculative import ngram_verify
+
+            verify = ngram_verify.verify_tokens()
+            if verify:
+                # every decode step is a verify of S tokens per request (SGLang's NGRAM worker verifies each step)
+                if input_ids.shape[0] % verify:
+                    raise ValueError(f"a decode graph of {input_ids.shape[0]} token rows under "
+                                     f"{ngram_verify.ENV}={verify}: the decode buckets count tokens, a multiple of it")
+                inputs = paged_verify_inputs(first["block_table_tensor"], first["slot_mapping"], positions,
+                                             kv_heads=attn.num_kv_heads, q_heads=attn.num_heads,
+                                             page=first["block_size"], s=verify)
+            else:
+                inputs = paged_decode_inputs(first["block_table_tensor"], first["slot_mapping"], positions,
+                                             kv_heads=attn.num_kv_heads, q_heads=attn.num_heads,
+                                             page=first["block_size"])
             fused_norm = os.environ.get(ATTN_FUSED_NORM_ENV, "0") == "1"
             for layer in self.layers:
                 if fused_norm:

@@ -801,6 +801,13 @@ class NeuronModelRuntime:
                 logger.info("[neuron] prefill moe_cte block ladder %s (%s)", self._moe_ladder, PREFILL_MOE_BLOCKS_ENV)
         return self._moe_ladder
 
+    def _decode_rows_per_seq(self) -> int:
+        """Token rows a request runs in a decode graph: a verify's k + 1 under SGLANG_NEURON_SPEC_VERIFY_TOKENS (every
+        decode step is then a verify), else 1."""
+        from sglang_neuron.speculative import ngram_verify
+
+        return ngram_verify.verify_tokens() or 1
+
     def _synthetic_inputs(self, kind: str, bucket: int, context: Optional[int] = None) -> dict:
         """Warm-up and idle-rank dummy inputs. KV writes land only in SGLang's reserved page 0 (slot 0) and reads only
         touch block 0, so a dummy never disturbs live requests."""
@@ -840,7 +847,7 @@ class NeuronModelRuntime:
                     out.update({f"{name}_out": torch.zeros((spec.sent_rows(T, tp), spec.hidden), dtype=spec.dtype,
                                                            device=dev) for name, spec in kinds.items()})
             return out
-        bs = bucket
+        bs = bucket * self._decode_rows_per_seq()
         seq_len = min(DUMMY_LIVE_CTX, context or self.buckets.max_model_len)
         # laid out like a real row's table: the reserved block for the live pages, -1 after them (a table of block 0 in
         # every column makes the attention read all of it, and an idle rank then holds up every rank's step)
@@ -899,13 +906,17 @@ class NeuronModelRuntime:
             if not synced or group_phase == "decode":
                 return StepPlan("idle", "decode", self.buckets.seqs_bucket(max(group_max, 1)))
             return StepPlan("idle", "prefill", self.buckets.prefill_bucket(max(group_max, 1)))
-        if mode.is_decode():
+        if mode.is_decode() or mode.is_target_verify():
+            # a verify (SGLang's TARGET_VERIFY) runs on the decode graphs over its token rows (speculative/ngram_verify)
             if synced and group_phase == "prefill":
                 raise RuntimeError(
                     "DP ranks disagree on phase this step (this rank: decode, group: prefill); "
                     "mixed phases across an EP-spanning DP group need disaggregated prefill/decode fleets"
                 )
             n = md.batch_size if md is not None else int(fb.batch_size)
+            if mode.is_target_verify():
+                # the decode buckets count requests; a verify's metadata counts its token rows
+                n = -(-n // self._decode_rows_per_seq())
             target = max(n, group_max) if synced else n
             context = None
             if len(self.buckets.decode_contexts) > 1 and md is not None and n:
@@ -1082,7 +1093,8 @@ class NeuronModelRuntime:
             padded_reqs = 1
             max_query_len = T
         else:
-            B = bucket
+            # a bucket of requests runs S token rows each under a verify graph (speculative/ngram_verify), else one
+            B = bucket * self._decode_rows_per_seq()
             n = bs_real
             if self.decode_token_width and getattr(self, "decode_token_assemble", True):
                 device_token_ids, token_control = self._decode_token_inputs(token_plan, token_ids, n, token_width)
@@ -1138,9 +1150,9 @@ class NeuronModelRuntime:
             if self._decode_cached_zero is None:
                 self._decode_cached_zero = upload(torch.tensor([[0]], dtype=torch.int32), dev)
             cached_t = self._decode_cached_zero
-            if bucket not in self._decode_sampling_positions:
-                self._decode_sampling_positions[bucket] = upload(torch.arange(bucket, dtype=torch.long), dev)
-            sampling_positions_d = self._decode_sampling_positions[bucket]
+            if B not in self._decode_sampling_positions:
+                self._decode_sampling_positions[B] = upload(torch.arange(B, dtype=torch.long), dev)
+            sampling_positions_d = self._decode_sampling_positions[B]
         attn_metadata: Dict[str, dict] = {}
         full_md = {
             "block_table_tensor": block_table_d, "slot_mapping": slot_mapping_d, "max_query_len": max_query_len,
@@ -1751,7 +1763,17 @@ class NeuronModelRuntime:
             raise RuntimeError("a pipeline boundary reached a runtime that is not a pipeline stage")
         kwargs = self.build_model_inputs(md, token_ids=token_ids, bucket=bucket, **self._sampling_kwargs(fb),
                                          token_plan=getattr(fb, "neuron_token_plan", None), context=context)
-        return self._run(kwargs, n_real=md.batch_size, phase="decode")
+        res = self._run(kwargs, n_real=md.batch_size, phase="decode")
+        if fb.forward_mode.is_target_verify():
+            # SGLang's verify reads the target's greedy tokens as the argmax of its logits: the device sampler's ids
+            from sglang_neuron.speculative import ngram_verify
+
+            sample = getattr(res, "neuron_sample", None)
+            if sample is None:
+                raise RuntimeError("a verify step's tokens are pending (async execution): launch with "
+                                   "--disable-overlap-schedule")
+            res.next_token_logits = ngram_verify.verify_logits(sample["tokens"])
+        return res
 
     def _run_decode_stage(self, fb, md, bucket: int, context, token_ids, pp_proxy):
         """A pipelined decode stage's step. Every stage hashes the same ids into the batch fingerprint: the relay's zero

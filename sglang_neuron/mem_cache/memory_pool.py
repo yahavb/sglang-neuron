@@ -156,6 +156,25 @@ class NeuronMHATokenToKVPool(KVCache):
         del self.k_buffer, self.v_buffer
         self.k_buffer, self.v_buffer, self.layer_pairs = [], [], None
 
+    def move_kv_cache(self, tgt_loc: torch.Tensor, src_loc: torch.Tensor):
+        """A speculative verify's accepted tokens to the front of their window (spec_utils.move_accept_tokens_to_target
+        _kvcache). A chain's accepted rows already sit there, so only a pair whose slots differ moves: a draft padding
+        row accepted beside its chain (speculative/ngram_verify), one eager copy per layer on the device."""
+        tgt = tgt_loc.to("cpu", torch.int64).reshape(-1)
+        src = src_loc.to("cpu", torch.int64).reshape(-1)
+        moved = tgt != src
+        if not bool(moved.any()):
+            return
+        tgt, src = tgt[moved], src[moved]
+        logger.info("[neuron] verify: moving %d accepted tokens' KV", int(tgt.numel()))
+        page = self.page_size
+        for buffers in (self.k_buffer, self.v_buffer):
+            for buf in buffers:
+                pages, heads, block = buf.shape[0], buf.shape[1], buf.shape[2]
+                flat = buf.view(pages, heads, block, -1)
+                rows = flat[(src // page).to(buf.device), :, (src % page).to(buf.device)]
+                flat[(tgt // page).to(buf.device), :, (tgt % page).to(buf.device)] = rows
+
     # access
     def _idx(self, layer_id: int) -> int:
         return layer_id - self.start_layer
@@ -277,6 +296,11 @@ def _refuse_unsupported_pool_options(kwargs: dict, options_off=None) -> None:
     the platform refuses --enable-memory-saver at launch. The pool refuses head dims other than its own itself
     (_refuse_other_head_dims)."""
     options_off = _POOL_OPTIONS_OFF if options_off is None else options_off
+    from sglang_neuron.speculative import ngram_verify
+
+    if ngram_verify.enabled():
+        # SGLang's speculative launches ask for KV copies: the pool's move_kv_cache serves the verify's accepted rows
+        options_off = {k: v for k, v in options_off.items() if k != "enable_kv_cache_copy"}
     on = sorted(k for k, off in options_off.items() if k in kwargs and kwargs[k] not in (off, None, False))
     if on:
         raise ValueError(f"the Neuron KV pool does not support {', '.join(f'{k}={kwargs[k]!r}' for k in on)}")

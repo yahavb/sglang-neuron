@@ -84,8 +84,10 @@ def _unserved_speculative(server_args, spec=None) -> bool:
     (catalog.ModelSpec.speculative_algorithms)."""
     from sglang_neuron.speculative.neuron_mtp import is_neuron_mtp
 
+    from sglang_neuron.speculative import ngram_verify
+
     algorithm = getattr(server_args, "speculative_algorithm", None)
-    return (bool(algorithm) and not is_neuron_mtp(algorithm)
+    return (bool(algorithm) and not is_neuron_mtp(algorithm) and not ngram_verify.serves(algorithm)
             and str(algorithm).upper() not in getattr(spec, "speculative_algorithms", ()))
 
 
@@ -181,6 +183,11 @@ def refuse_unserved(server_args, spec=None) -> None:
     asked = [name for name, on in unserved.items() if on]
     if asked:
         raise ValueError(f"sglang-neuron does not serve {', '.join(asked)}; launch without it")
+    from sglang_neuron.speculative import ngram_verify
+
+    spec_problems = ngram_verify.launch_problems(server_args)
+    if spec_problems:
+        raise ValueError("NGRAM speculative decoding on Neuron does not serve " + "; ".join(spec_problems))
     # SGLang's GPU-id arithmetic would put a rank on another server's core, or two ranks on one
     placed = [name for name, on in (("--base-gpu-id", _int(server_args, "base_gpu_id", 0) != 0),
                                     ("--gpu-id-step", _int(server_args, "gpu_id_step") != 1)) if on]
@@ -677,15 +684,29 @@ class NeuronSRTPlatform(SRTPlatform, NeuronDeviceMixin):
         the speculative arguments. Every other speculative launch was refused there."""
         from sglang_neuron import serving_policy
 
+        from sglang_neuron.speculative import ngram_verify
+
+        if ngram_verify.serves(algorithm):
+            return True
         served = serving_policy.current().speculative_algorithm
         return bool(served) and str(algorithm).upper() == served
 
     def get_speculative_worker_cls(self, algorithm: str):
         """SGLang's built-in speculative workers do not run on Neuron: every algorithm gets the platform's worker, which
-        builds the loaded model's own worker or refuses."""
+        builds the loaded model's own worker or refuses. NGRAM under SGLANG_NEURON_SPEC_VERIFY_TOKENS keeps SGLang's
+        own worker, whose verify runs on the decode graphs (speculative/ngram_verify)."""
+        from sglang_neuron.speculative import ngram_verify
+
+        if ngram_verify.serves(algorithm):
+            return None
         from sglang_neuron.model_executor.spec_worker import NeuronSpeculativeWorker
 
         return NeuronSpeculativeWorker
+
+    def get_speculative_cache_locs_fn(self):
+        from sglang_neuron.speculative import ngram_verify
+
+        return ngram_verify.assign_extend_cache_locs if ngram_verify.enabled() else None
 
     def get_graph_runner_cls(self) -> type:
         from sglang_neuron.model_executor.graph_runner import NeuronGraphRunner

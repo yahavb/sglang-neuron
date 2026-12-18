@@ -22,6 +22,9 @@ CONFIG, DEBUG, INTERNAL, BENCHMARK = "config", "debug", "internal", "benchmark"
 KNOBS: dict = {
     # the decode graphs' smaller context rungs (model_executor.graph_runner.BucketConfig.build)
     "SGLANG_NEURON_DECODE_CONTEXTS": CONFIG,
+    # SGLang's NGRAM speculative decoding: the k + 1 query tokens a verify row runs on the decode graphs
+    # (speculative/ngram_verify)
+    "SGLANG_NEURON_SPEC_VERIFY_TOKENS": CONFIG,
     # the prefill moe_cte block ladder (model_executor.graph_runner.prefill_moe_ladder)
     "SGLANG_NEURON_PREFILL_MOE_BLOCKS": CONFIG,
     # benchmark: the ladder without its fill check, to time the check (wrong outputs on an overflow)

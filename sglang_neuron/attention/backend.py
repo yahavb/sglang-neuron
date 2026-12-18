@@ -102,6 +102,8 @@ class NeuronAttnBackend(AttentionBackend):
                 seq_lens=torch.zeros((0,), dtype=torch.long), positions=positions[:0],
             )
 
+        if mode.is_target_verify():
+            return self._verify_metadata(fb, bs, req_pool_indices, seq_lens, out_cache_loc, positions)
         cached = int(fb.extend_prefix_lens[:bs].max()) if is_prefill else 0
         if self.dcp is not None:
             out_cache_loc = self.dcp.local_slots(out_cache_loc)
@@ -109,6 +111,29 @@ class NeuronAttnBackend(AttentionBackend):
             is_prefill=is_prefill, batch_size=bs, num_tokens=int(out_cache_loc.shape[0]),
             block_table=self._block_table(req_pool_indices, seq_lens, bs), slot_mapping=out_cache_loc,
             seq_lens=seq_lens, positions=positions, cached_seq_len=cached,
+        )
+
+    def _verify_metadata(self, fb, bs, req_pool_indices, seq_lens, out_cache_loc, positions) -> NeuronForwardMetadata:
+        """A verify (SGLang's TARGET_VERIFY: k + 1 draft tokens per request) as decode metadata over its token rows:
+        row t of request i = t // S keeps the request's block table, its own position and slot. The decode graphs
+        run S query tokens per request (speculative/ngram_verify), the request's prior from the cache below its first
+        position and the active tokens by the tree's chain rule."""
+        from sglang_neuron.speculative import ngram_verify
+
+        s = ngram_verify.verify_tokens()
+        width = int(getattr(fb.spec_info, "draft_token_num", 0) or 0)
+        if not s or width != s or out_cache_loc.shape[0] != bs * s:
+            raise RuntimeError(f"a verify of {out_cache_loc.shape[0]} tokens over {bs} requests (draft width {width}) "
+                               f"on decode graphs built for {ngram_verify.ENV}={s}")
+        if self.dcp is not None:
+            raise RuntimeError("a verify under DCP is not served")
+        ngram_verify.check_tree(getattr(fb.spec_info, "custom_mask", None), positions, bs, s)
+        ends = seq_lens + s
+        table = self._block_table(req_pool_indices, ends, bs)
+        return NeuronForwardMetadata(
+            is_prefill=False, batch_size=bs * s, num_tokens=bs * s,
+            block_table=table.repeat_interleave(s, dim=0), slot_mapping=out_cache_loc,
+            seq_lens=ends.repeat_interleave(s), positions=positions,
         )
 
     def _block_table(self, req_pool_indices: torch.Tensor, seq_lens: torch.Tensor, bs: int) -> torch.Tensor:
