@@ -32,8 +32,12 @@ from sglang_neuron.utils.neuron_utils import can_run_kernel
 # the kernel leaves the last block's weight-reuse flag unwritten (moe_cte_reuse_flag)
 moe_cte_reuse_flag.apply()
 
-# tokens per block: the kernel's tile of 128 rows
-BLOCK_SIZE = 128
+# tokens per block: the kernel's tile of 128 rows. QWEN3_VL_MOE_CTE_BLOCK=64 (opt-in): half blocks, for prefills where
+# most experts get far fewer than 128 tokens (a 544-token prefill: ~34 a local expert), so each block's matmuls run
+# over half the padding; the ladder's block counts (SGLANG_NEURON_PREFILL_MOE_BLOCKS) must be set for the new size
+import os as _os
+
+BLOCK_SIZE = int(_os.environ.get("QWEN3_VL_MOE_CTE_BLOCK", "128"))
 # (largest expert intermediate shard, most tokens per call) at which the kernel's SiLU form (no biases) matched the
 # torch path on a NeuronCore (trn3, LNC2): I 768 up to 8192 tokens; I 1408 and 1536 up to 2048, past which (4096
 # tokens) it returns NaN rows from about token 2600 on and garbage in others
