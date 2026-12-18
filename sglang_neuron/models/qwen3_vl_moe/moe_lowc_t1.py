@@ -38,8 +38,9 @@ SPLIT = os.environ.get("QWEN3_VL_LOWC_T1_SPLIT", "1") == "1"
 _QD = os.environ.get("QWEN3_VL_LOWC_T1_QD", "") or _Q
 # QWEN3_VL_LOWC_T1_OOB=0: weight DMAs without the out-of-range check (the ids are always in range)
 OOB = os.environ.get("QWEN3_VL_LOWC_T1_OOB", "1") == "1"
-# cross-core exchange (QWEN3_VL_LOWC_T1_X): rows = the 2 rows the other core needs (default), full = the 34 used rows;
-# rowsgp / fullgp = the same as 256-column sendrecvs on the GpSimd DMA (SBUF to SBUF)
+# cross-core exchange (QWEN3_VL_LOWC_T1_X): rows = the other core's 2 rows, one sendrecv each (default); rows1 = both
+# down blocks in column tile 0 (two PSUM banks), so that is one [1, 1024] row; full = the 34 used rows; a "gp" suffix:
+# the same as sendrecvs of <= 256 columns on the GpSimd DMA (SBUF to SBUF)
 XMODE = os.environ.get("QWEN3_VL_LOWC_T1_X", "rows")
 # QWEN3_VL_LOWC_T1_R4=1: the router's 16 matmuls in the 4 PE column tiles (h1 % 4), the 4 partial rows summed on the PE
 R4 = os.environ.get("QWEN3_VL_LOWC_T1_R4", "0") == "1"
@@ -101,7 +102,8 @@ def moe_lowc_t1(x, gamma, router_w, w_all, eps=1e-6):
     arow = [nl.ndarray((1, NJ, P), dtype=nl.float32, buffer=nl.sbuf) for _ in range(2)]
     for a in range(2):
         nisa.memset(arow[a], 0.0, engine=nisa.engine.gpsimd)
-    acc = nl.ndarray((P, OCH), dtype=nl.float32, buffer=nl.psum)
+    ONE = XMODE.startswith("rows1")
+    acc = nl.ndarray((P, 2 if ONE else 1, OCH), dtype=nl.float32, buffer=nl.psum)  # [row, bank, column]
     nisa.memset(acc, 0.0, engine=nisa.engine.vector)
 
     # norm: x^T [128, 16] (exact bf16 transpose), sum of squares per partition, total broadcast by the PE
@@ -230,36 +232,50 @@ def moe_lowc_t1(x, gamma, router_w, w_all, eps=1e-6):
     for k in range(NSL):
         c, j = k % 4, k // 4
         for b in range(2):
-            nisa.nc_matmul(acc[CW * b : CW * b + 2], hT[:, j, CW * c : CW * c + 2], dn(k, b),
-                           tile_position=(0, CW * b), tile_size=(P, CW), accumulate=True)
+            q, bank = (0, b) if ONE else (b, 0)
+            nisa.nc_matmul(acc[CW * q : CW * q + 2, bank, :], hT[:, j, CW * c : CW * c + 2], dn(k, b),
+                           tile_position=(0, CW * q), tile_size=(P, CW), accumulate=True)
 
     out = nl.ndarray((T, H), dtype=nl.float32, buffer=nl.shared_hbm)
-    R = CW + 2  # rows 0, 1 (block 0) and 32, 33 (block 1)
-    accs = nl.ndarray((R, OCH), dtype=nl.float32, buffer=nl.sbuf)
-    nisa.tensor_copy(dst=accs, src=acc[0:R], engine=nisa.engine.vector)
+    # SBUF copy: [row, column] with row 32b + ro[a], column j: H column (2a + b) * 512 + j; rows1: row ro[a], column
+    # 512b + j
+    R, NB = (2, 2) if ONE else (CW + 2, 1)
+    accs = nl.ndarray((R, NB * OCH), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=accs, src=acc.ap(pattern=[[NB * OCH, R], [1, NB * OCH]], offset=0),
+                     engine=nisa.engine.vector)
+
+    def rows(a):  # (SBUF row, first column, H column, width) of H half a
+        if ONE:
+            return [(ro[a], 0, a * 2 * OCH, 2 * OCH)]
+        return [(CW * b + ro[a], 0, (2 * a + b) * OCH, OCH) for b in range(2)]
 
     def store(a):
-        for b in range(2):
-            r = CW * b + ro[a]
-            nisa.dma_copy(dst=out[:, (2 * a + b) * OCH : (2 * a + b + 1) * OCH],
-                          src=accs[r : r + 1], dge_mode=nisa.dge_mode.hwdge, engine=nisa.engine.sync)
+        for r, c0, h0, wd in rows(a):
+            nisa.dma_copy(dst=out[:, h0 : h0 + wd], src=accs[r : r + 1, c0 : c0 + wd], dge_mode=nisa.dge_mode.hwdge,
+                          engine=nisa.engine.sync)
 
     if nc == 1:
         store(0)
         store(1)
         return out
-    recv = nl.ndarray((R, OCH), dtype=nl.float32, buffer=nl.sbuf)
+    recv = nl.ndarray((R, NB * OCH), dtype=nl.float32, buffer=nl.sbuf)
     gp = XMODE.endswith("gp")
-    for hh in range(2 if gp else 1):
-        c0, cn = (hh * 256, 256) if gp else (0, OCH)
-        if XR:
-            # rows 0 and 32 (the half the other core keeps) into the other core's rows 1 and 33
-            src = accs.ap(pattern=[[CW * OCH, 2], [1, cn]], offset=c0)
-            dst = recv.ap(pattern=[[CW * OCH, 2], [1, cn]], offset=OCH + c0)
-        else:
-            src, dst = accs[:, c0 : c0 + cn], recv[:, c0 : c0 + cn]
-        kw = dict(dma_engine=nisa.dma_engine.gpsimd_dma) if gp else {}
-        nisa.sendrecv(src=src, dst=dst, send_to_rank=1 - s, recv_from_rank=1 - s, pipe_id=hh, **kw)
+    if XR:
+        # the rows of the half the other core keeps (row ro = 0) into its rows of that half (ro = 1)
+        pieces = [(r - 1, r, c0, wd) for r, c0, _, wd in rows(s)]
+    else:
+        pieces = [(None, None, 0, NB * OCH)]
+    kw = dict(dma_engine=nisa.dma_engine.gpsimd_dma) if gp else {}
+    pipe = 0
+    for rs, rd, c0, wd in pieces:
+        step = 256 if gp else wd
+        for cc in range(c0, c0 + wd, step):
+            if rs is None:
+                src, dst = accs[:, cc : cc + step], recv[:, cc : cc + step]
+            else:
+                src, dst = accs[rs : rs + 1, cc : cc + step], recv[rd : rd + 1, cc : cc + step]
+            nisa.sendrecv(src=src, dst=dst, send_to_rank=1 - s, recv_from_rank=1 - s, pipe_id=pipe, **kw)
+            pipe += 1
     nisa.tensor_tensor(dst=accs, data1=accs, data2=recv, op=nl.add)
     store(s)
     return out
