@@ -20,6 +20,8 @@ Per layer, on device:
   still enter the matmul, so they must be finite: chunk 0 is always full (one token alone has K distinct experts),
   the second buffer is zeroed once before its first load, and later chunks reuse buffers that hold loaded weights."""
 
+import os
+
 import nki.isa as nisa
 import nki.language as nl
 from nkilib.core.moe.moe_tkg.mlp_tkg_gate_up_projection import _clamp_lower_upper_limit
@@ -141,6 +143,9 @@ def dedupe_experts_tkg(
     nbank = (CH + per_bank - 1) // per_bank
     for c in range(NCH):
         b = c % 2
+        coltile = os.environ.get("QWEN3_VL_MOE_GU_COLTILE", "0") == "1" and not ws and Tl <= 32
+        if coltile:
+            gct = psum((128, n), f"dd_gct{c}")  # slot j on partitions 32 * (j % 4), columns (j // 4) * 2I
         gu_ps = [psum((Tl, n), f"dd_gu_ps{c}_{q}") for q in range(nbank)]
         if ws:
             gT = psum((W, CH * Tl), f"dd_gT{c}")
@@ -150,6 +155,10 @@ def dedupe_experts_tkg(
                 wj = gu_buf[b][j].flatten_dims(2, 3).select(dim=1, index=h1)  # [H0, 2I]
                 if ws:
                     nisa.nc_matmul(gT[0:W, j * Tl : (j + 1) * Tl], wj, x, accumulate=(h1 > 0))
+                elif coltile:
+                    g, col = j % 4, (j // 4) * W
+                    nisa.nc_matmul(gct[32 * g : 32 * g + Tl, col : col + W], x, wj, accumulate=(h1 > 0),
+                                   tile_position=(0, 32 * g), tile_size=(128, 32))
                 else:
                     q, col = j // per_bank, (j % per_bank) * W
                     nisa.nc_matmul(gu_ps[q][0:Tl, col : col + W], x, wj, accumulate=(h1 > 0))
@@ -160,9 +169,14 @@ def dedupe_experts_tkg(
                 q, col = j // per_bank, (j % per_bank) * W
                 nisa.nc_transpose(dst=gu_ps[q][0:Tl, col : col + W], data=gTs[0:W, j * Tl : (j + 1) * Tl])
         gu = sb((Tl, CH * W), f32, f"dd_gu_sb{c}")
-        for q in range(nbank):
-            j0, j1 = q * per_bank, min(CH, (q + 1) * per_bank)
-            nisa.tensor_copy(dst=gu[0:Tl, j0 * W : j1 * W], src=gu_ps[q][0:Tl, 0 : (j1 - j0) * W])
+        if coltile:
+            for j in range(CH):
+                g, col = j % 4, (j // 4) * W
+                nisa.tensor_copy(dst=gu[0:Tl, j * W : (j + 1) * W], src=gct[32 * g : 32 * g + Tl, col : col + W])
+        else:
+            for q in range(nbank):
+                j0, j1 = q * per_bank, min(CH, (q + 1) * per_bank)
+                nisa.tensor_copy(dst=gu[0:Tl, j0 * W : j1 * W], src=gu_ps[q][0:Tl, 0 : (j1 - j0) * W])
         # padded slots: 0 written over whatever their stale weights gave (a select: 0 * NaN would be NaN)
         nisa.tensor_copy_predicated(
             dst=gu.reshape_dim(dim=1, shape=(CH, W)), src=0.0,
