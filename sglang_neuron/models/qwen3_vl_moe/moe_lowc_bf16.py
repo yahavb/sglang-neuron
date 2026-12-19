@@ -676,8 +676,11 @@ def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6, fp8_gu_scale=None, fp8_dn
         # 1 when this core's first overflow slot holds an expert (id < E), else 0
         k1 = ovf[0][0]
         kernel_assert(k1 >= NRAW, "dynamic overflow: the first overflow slot must read the skip row of ids")
+        # (row 1 sits on partition 1: a DMA brings the id to partition 0, where the compare can read it)
+        fid = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
+        nisa.dma_copy(dst=fid, src=tb["ids"][1:2, k1 : k1 + 1], dge_mode=nisa.dge_mode.hwdge, engine=nisa.engine.sync)
         fl = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
-        nisa.tensor_scalar(dst=fl, data=tb["ids"][1:2, k1 : k1 + 1], op0=nl.less, operand0=E)
+        nisa.tensor_scalar(dst=fl, data=fid, op0=nl.less, operand0=E)
         nov = nisa.register_alloc()
         nisa.register_load(nov, fl)
 
