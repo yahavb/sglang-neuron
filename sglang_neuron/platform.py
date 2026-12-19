@@ -480,11 +480,16 @@ def _check_plugin_env(server_args) -> None:
     env_registry.refuse_unknown()
     # before sampling, whose import reads it with a bare int()
     env_registry.non_negative_int("SGLANG_NEURON_MAX_TOP_LOGPROBS")
+    env_registry.non_negative_int("SGLANG_NEURON_TOPK_POOL")
+    env_registry.zero_or_one("SGLANG_NEURON_SAMPLED_DECODE_O2")
     from sglang_neuron import envs, sampling
     from sglang_neuron.distributed import pp_boundary_dump
     from sglang_neuron.model_executor import host_trace, profiling
 
     sampling.return_original_logprob()
+    if sampling.TOP_K_MAX < 8:
+        raise ValueError(f"SGLANG_NEURON_TOPK_POOL={sampling.TOP_K_MAX}: the topk_topp filter pool needs at least 8 "
+                         "tokens (one max8 round)")
     if sampling.sampler_mode() == "topk_topp" and sampling.MAX_TOP_LOGPROBS > sampling.TOP_K_MAX:
         raise ValueError(f"SGLANG_NEURON_MAX_TOP_LOGPROBS={sampling.MAX_TOP_LOGPROBS}: the topk_topp sampler returns "
                          f"the top logprobs from its filter pool of {sampling.TOP_K_MAX} tokens")

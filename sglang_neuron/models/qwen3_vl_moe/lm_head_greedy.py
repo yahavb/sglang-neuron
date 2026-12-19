@@ -45,14 +45,25 @@ def enabled() -> bool:
     return os.environ.get("QWEN3_VL_LM_HEAD_GREEDY", "0") == "1"
 
 
+def logits_enabled() -> bool:
+    """QWEN3_VL_LM_HEAD_LOGITS=1: the sampled modes' decode LM head is ``lm_head_logits`` (this kernel's weight stream,
+    the bf16 logits stored instead of reduced) in place of the XLA GEMV."""
+    return os.environ.get("QWEN3_VL_LM_HEAD_LOGITS", "0") == "1"
+
+
 def tail_enabled() -> bool:
     """QWEN3_VL_LM_HEAD_TAIL=1: chunk-wise reductions, the global token id from the kernel, greedy_pick after the gather."""
     return enabled() and os.environ.get("QWEN3_VL_LM_HEAD_TAIL", "0") == "1"
 
 
+def shape_fits(rows: int, hidden: int) -> bool:
+    """The x transpose needs rows * hidden / 128 <= 128."""
+    return hidden % (P * KG) == 0 and rows * (hidden // P) <= P
+
+
 def supports(rows: int, hidden: int) -> bool:
     """Whether the traced bucket takes the kernel: the x transpose needs rows * hidden / 128 <= 128."""
-    return enabled() and hidden % (P * KG) == 0 and rows * (hidden // P) <= P
+    return enabled() and shape_fits(rows, hidden)
 
 
 @nki.jit
@@ -283,3 +294,66 @@ def greedy_pick(gathered, last_id):
         nisa.dma_copy(dst=tok_out.reshape((B, 1)), src=tok, dge_mode=nisa.dge_mode.hwdge, engine=nisa.engine.sync)
         nisa.dma_copy(dst=lp_out.reshape((B, 1)), src=lp, dge_mode=nisa.dge_mode.hwdge, engine=nisa.engine.scalar)
     return tok_out, lp_out
+
+
+@nki.jit
+def lm_head_logits(x, w):
+    """x [B, H] bf16 (the final norm's rows), w [H, V] bf16 (this rank's vocabulary shard, [in, out]) -> [B, V] bf16
+    logits (QWEN3_VL_LM_HEAD_LOGITS): lm_head_greedy's weight stream and bf16 rounding, each core storing its half of
+    the columns instead of reducing them. The sampled modes' sampler takes the shard as it takes the XLA LM head's."""
+    B, H = x.shape
+    V = w.shape[1]
+    KT = H // P
+    kernel_assert(H == w.shape[0] and KT % KG == 0 and B * KT <= P, "need H % 256 == 0 and B * H / 128 <= 128")
+    _, nc, s = get_verified_program_sharding_info("lm_head_logits", (0, 1))
+    Vc = -(-V // nc)
+    v0 = s * Vc
+    Vm = min(Vc, V - v0)
+
+    x16 = nl.ndarray((B * KT, P), dtype=x.dtype, buffer=nl.sbuf)
+    nisa.dma_copy(dst=x16, src=x.reshape((B * KT, P)), dge_mode=nisa.dge_mode.hwdge, engine=nisa.engine.scalar)
+    tpx = nl.ndarray((P, B * KT), dtype=x.dtype, buffer=nl.psum)
+    nisa.nc_transpose(dst=tpx, data=x16)
+    xT = nl.ndarray((P, B, KT), dtype=x.dtype, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=xT.reshape((P, B * KT)), src=tpx, engine=nisa.engine.vector)
+
+    w_t = w.reshape((KT, P, V))
+    chunks = [(c0, min(CHUNK, Vm - c0)) for c0 in range(0, Vm, CHUNK)]
+    groups = list(range(0, KT, KG))
+    loads = [(c0, wd, k0) for c0, wd in chunks for k0 in groups]
+    nb = min(NBUF, len(loads))
+    bufs = [nl.ndarray((P, KG, CHUNK), dtype=w.dtype, buffer=nl.sbuf) for _ in range(nb)]
+    engines = (nisa.engine.sync, nisa.engine.scalar)
+
+    def load(i):
+        c0, wd, k0 = loads[i]
+        nisa.dma_copy(dst=bufs[i % nb][0:P, 0:KG, 0:wd],
+                      src=w_t[k0:k0 + KG, 0:P, v0 + c0:v0 + c0 + wd].permute((1, 0, 2)),
+                      dge_mode=nisa.dge_mode.hwdge, engine=engines[i % 2])
+
+    for i in range(nb):
+        load(i)
+    out = nl.ndarray((B, V), dtype=x.dtype, buffer=nl.shared_hbm)
+    i = 0
+    for j, (c0, wd) in enumerate(chunks):
+        nbk = -(-wd // BANK)
+        bws = [min(BANK, wd - b * BANK) for b in range(nbk)]
+        ps = nl.ndarray((B, nbk, BANK), dtype=nl.float32, buffer=nl.psum)
+        for k0 in groups:
+            buf = bufs[i % nb]
+            for dk in range(KG):
+                k = k0 + dk
+                for b in range(nbk):
+                    nisa.nc_matmul(dst=ps[0:B, b, 0:bws[b]], stationary=xT[0:P, 0:B, k],
+                                   moving=buf[0:P, dk, b * BANK:b * BANK + bws[b]], accumulate=k > 0)
+            if i + nb < len(loads):
+                load(i + nb)
+            i += 1
+        # the bf16 round of the bf16 LM head, then this chunk's columns out while the next chunk's weights stream
+        lg = nl.ndarray((B, CHUNK), dtype=x.dtype, buffer=nl.sbuf)
+        for b in range(nbk):
+            nisa.tensor_copy(dst=lg[0:B, b * BANK:b * BANK + bws[b]], src=ps[0:B, b, 0:bws[b]],
+                             engine=nisa.engine.vector)
+        nisa.dma_copy(dst=out[0:B, v0 + c0:v0 + c0 + wd], src=lg[0:B, 0:wd], dge_mode=nisa.dge_mode.hwdge,
+                      engine=engines[j % 2])
+    return out

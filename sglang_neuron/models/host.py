@@ -4,6 +4,7 @@ graphs (both on an aggregated server), follows each with the device sampler unle
 forward or the host samples, and loads their weights. A model's host names itself and builds its graphs."""
 
 import logging
+import os
 import shlex
 from types import MappingProxyType
 from typing import Iterable, Mapping, Tuple
@@ -101,7 +102,11 @@ class ModelHost(NeuronModel):
     def neuron_compiler_args(self, phase: str, default_args: list[str]) -> list[str]:
         """The decode compiles at -O2, without the modular-flow threshold, unless it traces the device sampler's top-k
         (top logprobs, or topk_topp), which -O2 miscompiles; a router's top-k is unaffected. Prefill keeps defaults."""
-        if phase != "decode" or sampling.MAX_TOP_LOGPROBS > 0 or sampling.sampler_mode() == "topk_topp":
+        # SGLANG_NEURON_SAMPLED_DECODE_O2=1 (opt-in): -O2 for those decodes too. Their top-k now runs in NKI kernels
+        # (sampling_topk), which the XLA optimization level does not compile
+        o2_anyway = os.environ.get("SGLANG_NEURON_SAMPLED_DECODE_O2", "0") == "1"
+        if phase != "decode" or (not o2_anyway and (sampling.MAX_TOP_LOGPROBS > 0
+                                                    or sampling.sampler_mode() == "topk_topp")):
             return default_args
         prefix = "--internal-hlo2tensorizer-options="
         args = []

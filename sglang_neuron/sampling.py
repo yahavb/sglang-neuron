@@ -48,7 +48,10 @@ DRAWING_MODES = ("temperature", "topk_topp")
 HOST_SAMPLER = "host"
 # The topk_topp filter pool: the global top TOP_K_MAX tokens per row. 256 holds any top_k a client commonly sends and
 # the nucleus of a peaked distribution exactly; its all-gather carries 5 + 2 * 256 values per row per shard.
-TOP_K_MAX = 256
+# SGLANG_NEURON_TOPK_POOL=<k> (opt-in, default 256) sets the pool: draws are unchanged for every request with
+# 1 <= top_k <= k (admission refuses a larger top_k); an unrestricted top_k with top_p < 1 keeps at most k tokens of
+# the nucleus. A smaller pool shortens both rotational top-k passes (about k / 8 rounds each) and the gather.
+TOP_K_MAX = int(os.environ.get("SGLANG_NEURON_TOPK_POOL", "256"))
 # SGLang's normalized "no top-k" value (sampling_params.TOP_K_ALL) and greedy threshold.
 TOP_K_ALL = 1 << 30
 GREEDY_TEMPERATURE = 1e-6
