@@ -182,6 +182,45 @@ def pe_k_transpose():
         mod._compute_tile_params = orig
 
 
+def kcap_enabled() -> bool:
+    """QWEN3_VL_MOE_ATTN_KCAP=<n>: raise attention_tkg's cap on the block positions one indirect K DMA transpose
+    gathers (nkilib: 64 on trn3) to n. nkilib batches rows into one transpose only when the row group size divides the
+    batch, so at 13 decode rows (prime) with 8 positions a row the cap of 64 leaves one transpose per row, 13 a layer,
+    each behind its own GpSimd descriptor build; with n >= 104 the 13 rows go in one. V already batches all 13
+    (cap 128). Exact: the same values land in the same SBUF layout."""
+    return _kcap() > 0
+
+
+def _kcap() -> int:
+    try:
+        return int(os.environ.get("QWEN3_VL_MOE_ATTN_KCAP", "0"))
+    except ValueError:
+        return 0
+
+
+@contextlib.contextmanager
+def k_dma_cap():
+    import importlib
+
+    mod = importlib.import_module("nkilib.core.attention.attention_tkg")
+    orig = mod._compute_dma_batch_params
+
+    def patched(num_folds, bs, granularity, cap, sbm, batching_cap=64):
+        # only the K call site passes cap=64 (V passes 160 / 128)
+        if cap == 64:
+            nf, nb = orig(num_folds, bs, granularity, cap=max(cap, _kcap()), sbm=sbm, batching_cap=batching_cap)
+            print(f"KMM attention K dma transpose: bs={bs} folds={num_folds} gran={granularity} cap {cap}->{_kcap()}:"
+                  f" {nf} folds x {nb} rows a transpose", file=sys.stderr, flush=True)
+            return nf, nb
+        return orig(num_folds, bs, granularity, cap=cap, sbm=sbm, batching_cap=batching_cap)
+
+    mod._compute_dma_batch_params = patched
+    try:
+        yield
+    finally:
+        mod._compute_dma_batch_params = orig
+
+
 def nosplit_enabled() -> bool:
     """QWEN3_VL_MOE_ATTN_NOSPLIT=<n>: for decode batches of at most n, attention_tkg does not shard the prior over the
     two physical cores of an LNC2 core; each core attends over the whole prior itself. Sharded, the cores trade their
@@ -680,6 +719,8 @@ def maybe():
         stack.enter_context(pe_k_transpose())
     if nosplit_enabled():
         stack.enter_context(no_sprior_split())
+    if kcap_enabled():
+        stack.enter_context(k_dma_cap())
     if bshard_enabled():
         stack.enter_context(batch_shard())
     if one_exchange_enabled():
