@@ -74,6 +74,13 @@ LAST = int(os.environ.get("QWEN3_VL_LOWC_LAST", "4"))
 _OQ = os.environ.get("QWEN3_VL_LOWC_OQ", "p")
 OVAT = int(os.environ.get("QWEN3_VL_LOWC_OVAT", "0"))
 _OMS = os.environ.get("QWEN3_VL_LOWC_OMS", "gpsimd")
+# QWEN3_VL_MOE_LOWC_NO_OMS=1 (measurement only, NOT exact, never ship): the overflow buffers are not cleared. An
+# unused overflow slot's DMA is skipped (id E, oob skip), so its buffer keeps whatever SBUF held before this kernel;
+# its affinity is 0, but stale bytes can be non-finite (float8_e4m3fn 0x7f/0xff are NaN, bf16 has NaN/inf patterns)
+# and NaN * 0 = NaN in h and in the down matmul, so one such slot can turn every token's output into NaN. With
+# finite stale bytes the output is unchanged (0 * finite = 0). Use it only to ablate the memset (~3 us a layer of
+# GpSimd at 13 rows) and see whether it sits on the critical path; a NaN-free answer proves nothing.
+NO_OMS = os.environ.get("QWEN3_VL_MOE_LOWC_NO_OMS", "0") == "1"
 # fp8 experts (the kernel called with fp8_gu_scale / fp8_dn_scale, sglang_model's QWEN3_VL_MOE_LOWC_FP8): w_all holds
 # float8_e4m3fn values, gate/up = fp8 * fp8_gu_scale and down = fp8 * fp8_dn_scale (one power of two per layer and
 # region, the same on every rank: trace-time constants). QWEN3_VL_MOE_LOWC_FP8_DOUBLE_ROW=1: x^T is cast to fp8 as well
@@ -508,7 +515,8 @@ def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6, fp8_gu_scale=None, fp8_dn
     obufs = []
     for _ in range(NOB if ovf else 0):  # (after the routing in program order: off its path)
         obufs.append(nl.ndarray((P, max(ns for _, ns in ovf), WC), dtype=w_all.dtype, buffer=nl.sbuf))
-        nisa.memset(obufs[-1], 0.0, engine=getattr(nisa.engine, _OMS))
+        if not NO_OMS:
+            nisa.memset(obufs[-1], 0.0, engine=getattr(nisa.engine, _OMS))
 
     # the down output of every tile accumulates in one PSUM bank, [32q + aT + t, j] = token t, column
     # 1024a + 512(q % 2) + j: PE column tile q takes the slots of parity q // 2, 512 columns of both down halves
