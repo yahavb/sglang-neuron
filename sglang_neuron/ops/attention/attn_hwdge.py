@@ -611,6 +611,8 @@ def blk_prep(pre):
             u32 = sbm.alloc_stack((128, B), dtype=nl.uint32, buffer=nl.sbuf)
             nisa.tensor_copy(u32, sp, engine=nisa.vector_engine)
             bufs.active_blocks_sb_u32 = u32
+            if k_batch_enabled() and atp.use_dma_transpose:
+                _k_batch_pad_table(sp, B, atp, sbm)
 
     mod._load_and_reshape_active_blk_table = patched
     try:
@@ -619,8 +621,121 @@ def blk_prep(pre):
         mod._load_and_reshape_active_blk_table = orig
 
 
+def k_batch_enabled() -> bool:
+    """QWEN3_VL_MOE_ATTN_KBATCH=<n>: attention_tkg's K load (one indirect dma_transpose on the software DGE, issued
+    by GpSimd) covers up to n decode rows per DMA, also when n does not divide the row count. nkilib batches rows into
+    one K transpose only by a divisor of the batch with rows * block_len <= 64 (trn3): at 13 rows and the 2048-token
+    graph (block_len 8 after its resize, one fold a core) that is 1, so each layer issues 13 K transposes a core, while
+    the V gather goes out as one DMA for all 13 and the 6-row graph as one K transpose for all 6. In the 13-row
+    profile the K transpose line (attention_tkg.py:2380) is 5% of all instruction time, the largest GpSimd line,
+    and a V gather of 13 rows costs GpSimd about what one K transpose of one row does: the issue cost is per DMA,
+    not per row. GpSimd is in order, so the V gather and the cores' softmax exchanges (GpSimd SB2SB) queue behind.
+    Groups are balanced (13 rows at n = 7 or 8: two DMAs of 7, the second with one padding row whose indices repeat
+    row 0's and whose K is never read; padding needs QWEN3_VL_MOE_ATTN_BLKPRE). At n >= 13: one DMA, no padding.
+    Exact: the same K values reach the same matmuls (only their place in the SBUF buffer changes)."""
+    return _k_batch_max() > 0
+
+
+def _k_batch_max() -> int:
+    try:
+        return int(os.environ.get("QWEN3_VL_MOE_ATTN_KBATCH", "0"))
+    except ValueError:
+        return 0
+
+
+def k_batch_plan(bs, n_folds, nkilib_rows, can_pad, batching_cap=64, n_max=None):
+    """(rows per K dma_transpose, rows padded to a whole number of groups), or None to keep nkilib's choice
+    (nkilib_rows). batching_cap: nkilib's limit on index columns per DMA (descriptor OOM seen at 128)."""
+    n = min(_k_batch_max() if n_max is None else n_max, bs, max(1, batching_cap // max(1, n_folds)))
+    if n <= 1:
+        return None
+    if can_pad:
+        groups = -(-bs // n)
+        m = -(-bs // groups)
+    else:
+        m = max(d for d in range(1, n + 1) if bs % d == 0)
+    if -(-bs // m) >= -(-bs // max(1, nkilib_rows)):
+        return None
+    return m, -(-bs // m) * m
+
+
+# per kernel trace: the K-load plan from blk_prep and the padded index table it built
+_KB = {}
+
+
+def _k_batch_pad_table(sp, B, atp, sbm):
+    """Called by blk_prep with the host's spread table sp [128, B] int32: plans the K groups and, when they need
+    padding, builds the K load's uint32 index table [128, padded] (pad columns repeat row 0's spread ids)."""
+    import nki.isa as nisa
+    import nki.language as nl
+
+    orig = _KB.get("orig_params")
+    if orig is None or not sbm.is_auto_alloc():
+        return
+    cap = 64 if nisa.get_nc_version() >= nisa.nc_version.gen4 else 32
+    _, nk = orig(1, B, atp.block_len, cap=cap, sbm=sbm)
+    plan = k_batch_plan(B, 1, nk, can_pad=True)
+    if plan is None:
+        return
+    m, Bp = plan
+    _KB["plan"] = (B, m)
+    if Bp > B:
+        u32p = sbm.alloc_stack((128, Bp), dtype=nl.uint32, buffer=nl.sbuf)
+        nisa.tensor_copy(u32p[:, 0:B], sp, engine=nisa.vector_engine)
+        nisa.tensor_copy(u32p[:, B:Bp], sp[:, 0:Bp - B], engine=nisa.vector_engine)
+        _KB["u32_k"] = u32p
+    print(f"KMM attention K load plan at bs={B}: {-(-B // m)} dma_transpose(s) of {m} rows (nkilib {B // nk} of "
+          f"{nk}), padded to {Bp}", file=sys.stderr, flush=True)
+
+
+@contextlib.contextmanager
+def k_batch_loads():
+    import importlib
+
+    mod = importlib.import_module("nkilib.core.attention.attention_tkg")
+    orig_params, orig_qk = mod._compute_dma_batch_params, mod._compute_qk_matmul
+    _KB.clear()
+    _KB["orig_params"] = orig_params
+
+    def params(num_folds, bs, granularity, cap, sbm, batching_cap=64):
+        nf, nb = orig_params(num_folds, bs, granularity, cap=cap, sbm=sbm, batching_cap=batching_cap)
+        if not _KB.get("in_qk") or nf != num_folds or not sbm.is_auto_alloc():
+            return nf, nb
+        pl = _KB.get("plan")
+        if pl is not None and pl[0] == bs:
+            m = pl[1]
+        else:
+            plan = k_batch_plan(bs, num_folds, nb, can_pad=False, batching_cap=batching_cap)
+            m = nb if plan is None else plan[0]
+        if m != nb:
+            print(f"KMM attention K load: {-(-bs // m)} dma_transpose(s) of {m} rows at bs={bs} (nkilib {nb})",
+                  file=sys.stderr, flush=True)
+        return nf, m
+
+    def qk(*args, **kwargs):
+        bufs = args[6] if len(args) > 6 else kwargs["bufs"]
+        saved = bufs.active_blocks_sb_u32
+        if _KB.get("u32_k") is not None:
+            bufs.active_blocks_sb_u32 = _KB["u32_k"]
+        _KB["in_qk"] = True
+        try:
+            return orig_qk(*args, **kwargs)
+        finally:
+            _KB["in_qk"] = False
+            bufs.active_blocks_sb_u32 = saved  # the V gather keeps the [128, B] table
+
+    mod._compute_dma_batch_params, mod._compute_qk_matmul = params, qk
+    try:
+        yield
+    finally:
+        mod._compute_dma_batch_params, mod._compute_qk_matmul = orig_params, orig_qk
+        _KB.clear()
+
+
 def maybe():
     stack = contextlib.ExitStack()
+    if k_batch_enabled():
+        stack.enter_context(k_batch_loads())
     if pe_k_transpose_enabled():
         stack.enter_context(pe_k_transpose())
     if nosplit_enabled():
