@@ -37,6 +37,9 @@ class PagedDecodeInputs:
     max_context: Tensor
     # QWEN3_VL_MOE_ATTN_BLKPRE=1: attention_tkg's per-core block index tables (attn_hwdge.block_table_prep)
     blk_pre: Tensor | None = None
+    # QWEN3_VL_MOE_ATTN_BSHARD_PAD=1: the same step's inputs with one padding row appended (an odd batch made even so
+    # attention_tkg's batch split applies); the layers run the attention on B + 1 rows and drop the last output row
+    padded: "PagedDecodeInputs | None" = None
 
 
 def paged_decode_inputs(block_table: Tensor, slots: Tensor, positions: Tensor, *, kv_heads: int, q_heads: int,
@@ -45,6 +48,13 @@ def paged_decode_inputs(block_table: Tensor, slots: Tensor, positions: Tensor, *
     row's pages), ``slots`` [B] the new token's slot, ``positions`` [B] its position. A padding row (slot 0, position 0)
     writes SGLang's reserved page 0 and attends nothing before itself."""
     rows, blocks = block_table.shape
+    if _pad_rows(rows):
+        # the padding row as the runtime's own: slot 0, position 0, no prior pages (SGLang's reserved page 0)
+        padded = paged_decode_inputs(
+            torch.cat([block_table, torch.full_like(block_table[:1], -1)]), torch.cat([slots, torch.zeros_like(slots[:1])]),
+            torch.cat([positions, torch.zeros_like(positions[:1])]), kv_heads=kv_heads, q_heads=q_heads, page=page)
+    else:
+        padded = None
     heads = torch.arange(kv_heads, device=block_table.device, dtype=torch.int64)
     pages = block_table.to(torch.int64)
     folded = pages[:, None, :] * kv_heads + heads[None, :, None]
@@ -62,7 +72,27 @@ def paged_decode_inputs(block_table: Tensor, slots: Tensor, positions: Tensor, *
         active_mask=torch.ones((1, rows, q_heads, 1), dtype=torch.uint8, device=block_table.device),
         max_context=(positions.max() + 1).to(torch.int32).reshape(1),
         blk_pre=_blk_pre(table, kv_heads),
+        padded=padded,
     )
+
+
+def bshard_pad_enabled() -> bool:
+    """QWEN3_VL_MOE_ATTN_BSHARD_PAD=1 (with QWEN3_VL_MOE_ATTN_BSHARD=<n>): an odd decode batch B >= 3 with B + 1 <= n
+    runs its attention on B + 1 rows, the extra one a padding row (slot 0 on the reserved page 0, position 0, no prior,
+    a copy of the last row's input), so attention_tkg splits the rows over the two cores instead of each row's prior.
+    The other layers stay at B rows. The real rows' math is the batch-split attention's (BSHARD's), the padding row's
+    output is dropped."""
+    import os
+
+    return os.environ.get("QWEN3_VL_MOE_ATTN_BSHARD_PAD", "0") == "1"
+
+
+def _pad_rows(rows: int) -> bool:
+    if not bshard_pad_enabled() or rows < 3 or rows % 2 == 0:
+        return False
+    from sglang_neuron.ops.attention import attn_hwdge
+
+    return rows + 1 <= attn_hwdge._bshard_max_batch()
 
 
 def _blk_pre(table: Tensor, kv_heads: int) -> Tensor | None:
@@ -466,6 +496,17 @@ def attention_decode_paged(x: Tensor, *, w_qkv: Tensor, bias_qkv: Tensor | None,
         out, _, _ = wrap_nki(_attention_block_tkg)[get_logical_nc_config()](x, W_qkv_b=w_qkv_b, W_out_b=w_out_b,
                                                                              **args)
         return out
+    if inputs.padded is not None and x.shape[0] == inputs.table.shape[0]:
+        # QWEN3_VL_MOE_ATTN_BSHARD_PAD: B + 1 rows through the kernel, the last (padding) row's output dropped
+        B, pi = x.shape[0], inputs.padded
+        args.update(cos=torch.cat([cos, cos[:, -1:]], dim=1), sin=torch.cat([sin, sin[:, -1:]], dim=1),
+                    active_blocks_table=pi.table, attention_mask=pi.active_mask, kv_cache_update_idx=pi.update_idx,
+                    pos_ids=pi.pos_ids, max_context_len=pi.max_context)
+        args.pop("blk_pre", None)
+        if pi.blk_pre is not None:
+            args.update(blk_pre=pi.blk_pre)
+        out, _, _ = wrap_nki(_attention_block_tkg)[get_logical_nc_config()](torch.cat([x, x[-1:]]), **args)
+        return out[:B]
     out, _, _ = wrap_nki(_attention_block_tkg)[get_logical_nc_config()](x, **args)
     return out
 
