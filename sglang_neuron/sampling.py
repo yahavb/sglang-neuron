@@ -97,6 +97,34 @@ def grammar_shard_mask(bitmask: torch.Tensor, rows: int, start: int, width: int)
     return out
 
 
+def shard_words(width: int) -> int:
+    """The int32 words that hold a ``width``-token shard starting at any bit of its first word."""
+    return -(-width // 32) + 1
+
+
+def grammar_shard_words(bitmask: torch.Tensor, rows: int, first: int, words: int) -> torch.Tensor:
+    """xgrammar's int32 bitmask [r, ceil(V / 32)] as words [first, first + words) of each row, int32 [rows, words]; rows
+    past r and words past the bitmask are -1 (every token allowed)."""
+    out = torch.full((rows, words), -1, dtype=torch.int32)
+    r = min(int(bitmask.shape[0]), rows)
+    n = max(0, min(words, int(bitmask.shape[1]) - first))
+    if r and n:
+        out[:r, :n] = bitmask[:r, first:first + n].to(torch.int32)
+    return out
+
+
+# bit k of a word as an int32 constant: the device tests bits with AND, never shifting a negative int32
+_BITS = [(1 << k) - (1 << 32) if k == 31 else 1 << k for k in range(32)]
+
+
+def unpack_vocab_mask(words: torch.Tensor, index: torch.Tensor) -> torch.Tensor:
+    """SGLANG_NEURON_DEVICE_GRAMMAR_PACKED: words int32 [R, W] -> uint8 [R, shard], the shard's columns ``index`` of
+    the unpacked bits (bit i of word j: column 32j + i)."""
+    bits = torch.tensor(_BITS, dtype=torch.int32, device=words.device)
+    unpacked = (torch.bitwise_and(words.unsqueeze(-1), bits) != 0).reshape(words.shape[0], -1)
+    return torch.index_select(unpacked, 1, index).to(torch.uint8)
+
+
 def sampler_mode() -> str:
     """This server's sampler mode (SGLANG_NEURON_SAMPLER), validated."""
     mode = os.environ.get("SGLANG_NEURON_SAMPLER", "greedy").strip().lower() or "greedy"

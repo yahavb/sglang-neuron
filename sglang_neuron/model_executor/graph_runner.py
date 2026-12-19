@@ -395,6 +395,7 @@ class NeuronModelRuntime:
         from sglang_neuron import sampling as _sampling
 
         self._device_grammar = _sampling.device_grammar()
+        self._grammar_packed = self._device_grammar and os.environ.get("SGLANG_NEURON_DEVICE_GRAMMAR_PACKED", "0") == "1"
         sa = model_runner.server_args
         role = str(getattr(sa, "disaggregation_mode", "null"))
         # graph families: a disaggregated role builds its own phase only; an aggregated server builds one runtime per
@@ -1205,6 +1206,8 @@ class NeuronModelRuntime:
             out.update(self._sampling_inputs(md, n, padded_reqs, temperatures, seeds, dev, filters))
         if self._device_grammar:
             out["sampling_vocab_mask"] = self._grammar_input(md, padded_reqs, dev)
+            if self._grammar_packed:
+                out["sampling_vocab_index"] = self._grammar_index(dev)
         if extra_d:  # last, where a subclass adding its own upload puts them: the same argument order
             out.update(extra_d)
         return out
@@ -1260,21 +1263,46 @@ class NeuronModelRuntime:
         from sglang_neuron.backend.device_io import upload
 
         width = -(-self.vocab_size // self.model_tp_size)
+        start = self.model_tp_rank * width
+        if self._grammar_packed:
+            # SGLANG_NEURON_DEVICE_GRAMMAR_PACKED: the shard's words as int32 [rows, words], unpacked in the graph
+            first, words = start // 32, sampling.shard_words(width)
+            allow = torch.full((rows, words), -1, dtype=torch.int32)
+        else:
+            allow = torch.ones(rows, width, dtype=torch.uint8)
         if getattr(md, "grammar_placeholder", False):
-            # an early-built step's stand-in, replaced at the launch: its own staged copy, so the step's mask keeps its
-            return self._staged(("sampling_vocab_mask", "allow"), torch.ones(rows, width, dtype=torch.uint8), dev)
+            # an early-built step's stand-in, replaced at the launch; staged under its own key, so the step's real mask
+            # keeps its staged copy
+            return self._staged(("sampling_vocab_mask", "allow"), allow, dev)
         bitmask = getattr(md, "grammar_bitmask", None)
-        host = (torch.ones(rows, width, dtype=torch.uint8) if bitmask is None
-                else sampling.grammar_shard_mask(bitmask, rows, self.model_tp_rank * width, width))
+        if bitmask is None:
+            host = allow
+        elif self._grammar_packed:
+            host = sampling.grammar_shard_words(bitmask, rows, first, words)
+        else:
+            host = sampling.grammar_shard_mask(bitmask, rows, start, width)
         if bitmask is not None and self.model_tp_rank == 0:
             self._grammar_logged = getattr(self, "_grammar_logged", 0) + 1
             if self._grammar_logged <= 40 or self._grammar_logged % 500 == 0:
+                allowed = (sampling.grammar_shard_mask(bitmask, rows, start, width) if self._grammar_packed else host)
                 logger.info("[neuron] grammar mask step %d (%s): rows %d, allowed per row in rank 0's shard %s",
                             self._grammar_logged, "prefill" if md.is_prefill else "decode", rows,
-                            host.sum(dim=1).tolist())
+                            allowed.sum(dim=1).tolist())
         if md.is_prefill:
             return upload(host, dev)
         return self._staged("sampling_vocab_mask", host, dev)
+
+    def _grammar_index(self, dev):
+        """SGLANG_NEURON_DEVICE_GRAMMAR_PACKED: the columns of this rank's shard in its unpacked words (the shard starts
+        at a bit of the first word that differs by rank), int64 [shard], uploaded once."""
+        cached = getattr(self, "_grammar_index_d", None)
+        if cached is None:
+            width = -(-self.vocab_size // self.model_tp_size)
+            lo = self.model_tp_rank * width % 32
+            from sglang_neuron.backend.device_io import upload
+
+            cached = self._grammar_index_d = upload(torch.arange(lo, lo + width, dtype=torch.int64), dev)
+        return cached
 
     def _grammar_defers(self, fb, pp_proxy=None) -> bool:
         """SGLANG_NEURON_DEVICE_GRAMMAR under the overlap schedule: a batch with a grammar row launches at its sample.
@@ -1296,6 +1324,19 @@ class NeuronModelRuntime:
         res.neuron_deferred = launch
         return res
 
+    def _grammar_batch_matcher(self):
+        """SGLANG_NEURON_DEVICE_GRAMMAR_BATCH_FILL=<threads>: one xgrammar BatchGrammarMatcher per runtime (every rank fills
+        its own copy of the batch's mask, so the threads a rank takes are few); unset or 0: rows filled one at a time."""
+        threads = int(os.environ.get("SGLANG_NEURON_DEVICE_GRAMMAR_BATCH_FILL", "0") or 0)
+        if threads <= 0:
+            return None
+        batch = getattr(self, "_grammar_batch", None)
+        if batch is None:
+            import xgrammar
+
+            batch = self._grammar_batch = xgrammar.BatchGrammarMatcher(max_threads=threads)
+        return batch
+
     def _note_grammar(self, fb, md) -> None:
         """SGLANG_NEURON_DEVICE_GRAMMAR: the batch's grammar bitmask on md (None: no row has a grammar), filled as
         SGLang's SamplingBatchInfo.update_regex_vocab_mask fills it, on the host."""
@@ -1316,7 +1357,13 @@ class NeuronModelRuntime:
         entries = [GrammarRow(row=i, grammar=g) for i, g in enumerate(grammars)
                    if g and not g.finished and not g.is_terminated()]
         if entries:
-            first.fill_vocab_mask_batched(entries, mask)
+            batch = self._grammar_batch_matcher()
+            if batch is not None and all(hasattr(e.grammar, "matcher") for e in entries):
+                # SGLANG_NEURON_DEVICE_GRAMMAR_BATCH_FILL: xgrammar fills the rows on a thread pool
+                batch.batch_fill_next_token_bitmask([e.grammar.matcher for e in entries], mask,
+                                                    indices=[e.row for e in entries])
+            else:
+                first.fill_vocab_mask_batched(entries, mask)
             md.grammar_bitmask = mask
 
     def _staged(self, key, host: torch.Tensor, dev):

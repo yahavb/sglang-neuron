@@ -220,6 +220,9 @@ class SampledExecution(nn.Module):
     def forward(self, **kwargs):
         rank = self.group.rank_in_group_tensor
         vocab_mask = kwargs.pop("sampling_vocab_mask", None)  # SGLANG_NEURON_DEVICE_GRAMMAR
+        vocab_index = kwargs.pop("sampling_vocab_index", None)  # SGLANG_NEURON_DEVICE_GRAMMAR_PACKED
+        if vocab_index is not None:
+            vocab_mask = sampling.unpack_vocab_mask(vocab_mask, vocab_index)
         if self.mode == "greedy":
             return sampling.greedy_sharded_logits(sampling.mask_vocab(self.model_graph(**kwargs), vocab_mask),
                                                   self.group, rank, self.vocabulary_size)
