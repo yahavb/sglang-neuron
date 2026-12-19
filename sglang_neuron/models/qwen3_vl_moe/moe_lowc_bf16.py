@@ -41,6 +41,10 @@ import nki.language as nl
 SILU_EXP = os.environ.get("QWEN3_VL_MOE_LOWC_SILU_EXP", "0") == "1"
 # QWEN3_VL_MOE_LOWC_RSQRT_POOL=1: the norm's rsqrt as a GpSimd tensor_scalar, off the Scalar activation tables
 RSQRT_POOL = os.environ.get("QWEN3_VL_MOE_LOWC_RSQRT_POOL", "0") == "1"
+# QWEN3_VL_MOE_LOWC_RSQRT_DVE=1: the norm's rsqrt as a Vector-engine tensor_scalar. The Scalar engine then keeps the
+# attention's exp table through the router's exp (no rsqrt table load before it and no exp reload after it): two
+# activation-table loads a decode layer fewer. Numerics: the Vector ALU's fp32 rsqrt instead of the Scalar table's.
+RSQRT_DVE = os.environ.get("QWEN3_VL_MOE_LOWC_RSQRT_DVE", "0") == "1"
 # QWEN3_VL_MOE_LOWC_OUT_BF16=1: the kernel returns x's dtype (rounded on Vector), not fp32
 OUT_BF16 = os.environ.get("QWEN3_VL_MOE_LOWC_OUT_BF16", "0") == "1"
 
@@ -287,7 +291,9 @@ def rstd_rows(x_sb, T, H, eps):
     nisa.tensor_reduce(dst=ssq, op=nl.add, data=ss, axis=1)
     rstd = nl.ndarray((T, 1), dtype=nl.float32, buffer=nl.sbuf)
     nisa.tensor_scalar(dst=rstd, data=ssq, op0=nl.multiply, operand0=1.0 / H, op1=nl.add, operand1=float(eps))
-    if RSQRT_POOL:
+    if RSQRT_DVE:
+        nisa.tensor_scalar(dst=rstd, data=rstd, op0=nl.rsqrt, operand0=0.0, engine=nisa.engine.vector)
+    elif RSQRT_POOL:
         # on GpSimd: no Scalar activation-table switch from the attention's exp to rsqrt and back to the router's exp
         nisa.tensor_scalar(dst=rstd, data=rstd, op0=nl.rsqrt, operand0=0.0, engine=nisa.engine.gpsimd)
     else:
