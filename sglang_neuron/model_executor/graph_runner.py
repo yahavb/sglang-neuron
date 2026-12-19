@@ -395,6 +395,7 @@ class NeuronModelRuntime:
         from sglang_neuron import sampling as _sampling
 
         self._device_grammar = _sampling.device_grammar()
+        self._grammar_split = os.environ.get("SGLANG_NEURON_DEVICE_GRAMMAR_SPLIT", "0") == "1"
         sa = model_runner.server_args
         role = str(getattr(sa, "disaggregation_mode", "null"))
         # graph families: a disaggregated role builds its own phase only; an aggregated server builds one runtime per
@@ -731,6 +732,10 @@ class NeuronModelRuntime:
             shapes += [("prefill", tb, None) for tb in self.buckets.prefill_token_buckets]
         else:
             shapes += [("decode", bs, c) for bs in self.buckets.num_seqs_buckets for c in self.buckets.decode_contexts]
+            if self._device_grammar and self._grammar_split:
+                # SGLANG_NEURON_DEVICE_GRAMMAR_SPLIT: a masked twin of every decode graph, for batches with a grammar row
+                shapes += [("decode+mask", bs, c) for bs in self.buckets.num_seqs_buckets
+                           for c in self.buckets.decode_contexts]
         return shapes
 
     def warmup_all(self):
@@ -847,6 +852,7 @@ class NeuronModelRuntime:
             positions=torch.full((bs,), seq_len - 1, dtype=torch.long),
             cached_seq_len=0,
         )
+        md.grammar_rows = kind == "decode+mask"  # SGLANG_NEURON_DEVICE_GRAMMAR_SPLIT's masked twin
         out = self.build_model_inputs(md, token_ids=torch.ones(bs, dtype=torch.int32), bucket=bs, context=context)
         if getattr(self, "pp_active", False):
             # a decode stage's boundary stand-ins, in the served order (after the step's own inputs): zeros in, and slots
@@ -1203,7 +1209,8 @@ class NeuronModelRuntime:
 
         if self.sampler_mode in DRAWING_MODES:
             out.update(self._sampling_inputs(md, n, padded_reqs, temperatures, seeds, dev, filters))
-        if self._device_grammar:
+        if self._device_grammar and (md.is_prefill or not self._grammar_split or getattr(md, "grammar_rows", False)):
+            # SGLANG_NEURON_DEVICE_GRAMMAR_SPLIT: a decode without a grammar row runs the plain graph (no mask input)
             out["sampling_vocab_mask"] = self._grammar_input(md, padded_reqs, dev)
         if extra_d:  # last, where a subclass adding its own upload puts them: the same argument order
             out.update(extra_d)
@@ -1301,6 +1308,7 @@ class NeuronModelRuntime:
         md.grammar_bitmask = None
         si = getattr(fb, "sampling_info", None)
         grammars = getattr(si, "grammars", None)
+        md.grammar_rows = grammars is not None  # the batch carries a grammar row: the masked graph
         if not grammars:
             return
         from sglang.srt.constrained.base_grammar_backend import GrammarRow
