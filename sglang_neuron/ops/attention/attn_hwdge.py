@@ -182,6 +182,35 @@ def pe_k_transpose():
         mod._compute_tile_params = orig
 
 
+class _NisaNoKT:
+    def __init__(self, nisa):
+        self._nisa, self.calls = nisa, 0
+
+    def __getattr__(self, name):
+        return getattr(self._nisa, name)
+
+    def dma_transpose(self, *args, **kwargs):
+        self.calls += 1
+        return None
+
+
+@contextlib.contextmanager
+def no_k_transpose_ablation():
+    """QWEN3_VL_MOE_ATTN_ABL_NOKT=1 (ablation only, wrong output): attention_tkg's indirect K DMA transposes are
+    dropped, so K is never loaded. Timing ceiling for any change to the 13-row K load (batched transposes, a
+    pre-transposed cache, a PE transpose); rows up to PE_KT take the PE path and are unaffected."""
+    import importlib
+
+    mod = importlib.import_module("nkilib.core.attention.attention_tkg")
+    orig = mod.nisa
+    mod.nisa = _NisaNoKT(orig)
+    print("KMM attention ABLATION: K DMA transposes dropped (output wrong)", file=sys.stderr, flush=True)
+    try:
+        yield
+    finally:
+        mod.nisa = orig
+
+
 def nosplit_enabled() -> bool:
     """QWEN3_VL_MOE_ATTN_NOSPLIT=<n>: for decode batches of at most n, attention_tkg does not shard the prior over the
     two physical cores of an LNC2 core; each core attends over the whole prior itself. Sharded, the cores trade their
@@ -680,6 +709,8 @@ def maybe():
         stack.enter_context(pe_k_transpose())
     if nosplit_enabled():
         stack.enter_context(no_sprior_split())
+    if os.environ.get("QWEN3_VL_MOE_ATTN_ABL_NOKT", "0") == "1":
+        stack.enter_context(no_k_transpose_ablation())
     if bshard_enabled():
         stack.enter_context(batch_shard())
     if one_exchange_enabled():
