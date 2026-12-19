@@ -630,8 +630,10 @@ def k_batch_enabled() -> bool:
     profile the K transpose line (attention_tkg.py:2380) is 5% of all instruction time, the largest GpSimd line,
     and a V gather of 13 rows costs GpSimd about what one K transpose of one row does: the issue cost is per DMA,
     not per row. GpSimd is in order, so the V gather and the cores' softmax exchanges (GpSimd SB2SB) queue behind.
-    Groups are balanced (13 rows at n = 7 or 8: two DMAs of 7, the second with one padding row whose indices repeat
-    row 0's and whose K is never read; padding needs QWEN3_VL_MOE_ATTN_BLKPRE). At n >= 13: one DMA, no padding.
+    Groups are balanced and each stays within nkilib's transpose size (rows * block_len <= 64; larger ones fail to
+    compile, NCC_IBIR233): 13 rows at block_len 8 and n >= 7 become two DMAs of 7, the second with one padding row
+    whose indices repeat row 0's and whose K is never read (padding needs QWEN3_VL_MOE_ATTN_BLKPRE). Graphs of
+    <= 6 rows, and plans needing more than one padding row, keep nkilib's loads.
     Exact: the same K values reach the same matmuls (only their place in the SBUF buffer changes)."""
     return _k_batch_max() > 0
 
@@ -643,15 +645,23 @@ def _k_batch_max() -> int:
         return 0
 
 
-def k_batch_plan(bs, n_folds, nkilib_rows, can_pad, batching_cap=64, n_max=None):
+def k_batch_plan(bs, n_folds, nkilib_rows, can_pad, granularity, cap, batching_cap=64, n_max=None):
     """(rows per K dma_transpose, rows padded to a whole number of groups), or None to keep nkilib's choice
-    (nkilib_rows). batching_cap: nkilib's limit on index columns per DMA (descriptor OOM seen at 128)."""
-    n = min(_k_batch_max() if n_max is None else n_max, bs, max(1, batching_cap // max(1, n_folds)))
+    (nkilib_rows). Each transpose stays within nkilib's own size limit (rows * folds * granularity <= cap, 64
+    positions on trn3): above it neuronx-cc rejects the indirect transpose (NCC_IBIR233, seen at 6 rows of
+    block_len 16 and at 13 rows of block_len 8). At most one padding row; graphs of <= 6 rows are never touched.
+    batching_cap: nkilib's limit on index columns per DMA (descriptor OOM seen at 128)."""
+    if bs <= 6:
+        return None
+    n = min(_k_batch_max() if n_max is None else n_max, bs, max(1, batching_cap // max(1, n_folds)),
+            cap // max(1, n_folds * granularity))
     if n <= 1:
         return None
     if can_pad:
         groups = -(-bs // n)
         m = -(-bs // groups)
+        if groups * m - bs > 1:
+            return None
     else:
         m = max(d for d in range(1, n + 1) if bs % d == 0)
     if -(-bs // m) >= -(-bs // max(1, nkilib_rows)):
@@ -674,7 +684,7 @@ def _k_batch_pad_table(sp, B, atp, sbm):
         return
     cap = 64 if nisa.get_nc_version() >= nisa.nc_version.gen4 else 32
     _, nk = orig(1, B, atp.block_len, cap=cap, sbm=sbm)
-    plan = k_batch_plan(B, 1, nk, can_pad=True)
+    plan = k_batch_plan(B, 1, nk, can_pad=True, granularity=atp.block_len, cap=cap)
     if plan is None:
         return
     m, Bp = plan
@@ -705,7 +715,8 @@ def k_batch_loads():
         if pl is not None and pl[0] == bs:
             m = pl[1]
         else:
-            plan = k_batch_plan(bs, num_folds, nb, can_pad=False, batching_cap=batching_cap)
+            plan = k_batch_plan(bs, num_folds, nb, can_pad=False, granularity=granularity, cap=cap,
+                                 batching_cap=batching_cap)
             m = nb if plan is None else plan[0]
         if m != nb:
             print(f"KMM attention K load: {-(-bs // m)} dma_transpose(s) of {m} rows at bs={bs} (nkilib {nb})",
