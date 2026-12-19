@@ -87,6 +87,12 @@ ROUTE_EARLY = os.environ.get("QWEN3_VL_LOWC_ROUTE_EARLY", "0") == "1"
 _WQ2 = os.environ.get("QWEN3_VL_LOWC_WSPLIT_Q2", "s")
 OVAT = int(os.environ.get("QWEN3_VL_LOWC_OVAT", "0"))
 _OMS = os.environ.get("QWEN3_VL_LOWC_OMS", "gpsimd")
+# QWEN3_VL_LOWC_OVF_DYN=1: the overflow tiles leave the static order and run after the main tiles inside a runtime
+# loop of 0 or 1 iterations (nl.fori_loop on a register): 1 only when this core's first overflow slot holds an expert
+# (routing wider than the main tiles), so the usual case skips their buffer clear, loads and compute. Exact when the
+# loop is skipped (the static overflow tiles add exact zeros); when it runs, the overflow slots are summed after the
+# main tiles instead of between them (fp32 PSUM accumulation order).
+OVF_DYN = os.environ.get("QWEN3_VL_LOWC_OVF_DYN", "0") == "1"
 # fp8 experts (the kernel called with fp8_gu_scale / fp8_dn_scale, sglang_model's QWEN3_VL_MOE_LOWC_FP8): w_all holds
 # float8_e4m3fn values, gate/up = fp8 * fp8_gu_scale and down = fp8 * fp8_dn_scale (one power of two per layer and
 # region, the same on every rank: trace-time constants). QWEN3_VL_MOE_LOWC_FP8_DOUBLE_ROW=1: x^T is cast to fp8 as well
@@ -534,13 +540,17 @@ def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6, fp8_gu_scale=None, fp8_dn
     # overflow tile i follows main tile OVAT + i; two overflow buffers (alternating) when two overflow tiles are
     # adjacent in that order, else one
     order = [("m", t) for t in range(len(main))]
-    for i in range(len(ovf)):
+    DYN = OVF_DYN and bool(ovf)
+    for i in range(0 if DYN else len(ovf)):
         order.insert(min(OVAT + 1 + 2 * i, len(order)), ("o", i))
     NOB = 2 if any(order[i][0] == order[i + 1][0] == "o" for i in range(len(order) - 1)) else 1
+    if DYN:
+        NOB = min(2, len(ovf))
     obufs = []
     for _ in range(NOB if ovf else 0):  # (after the routing in program order: off its path)
         obufs.append(nl.ndarray((P, max(ns for _, ns in ovf), WC), dtype=w_all.dtype, buffer=nl.sbuf))
-        nisa.memset(obufs[-1], 0.0, engine=getattr(nisa.engine, _OMS))
+        if not DYN:
+            nisa.memset(obufs[-1], 0.0, engine=getattr(nisa.engine, _OMS))
 
     # the down output of every tile accumulates in one PSUM bank, [32q + aT + t, j] = token t, column
     # 1024a + 512(q % 2) + j: PE column tile q takes the slots of parity q // 2, 512 columns of both down halves
@@ -643,7 +653,7 @@ def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6, fp8_gu_scale=None, fp8_dn
         kernel_assert(WSPLIT in ("trim", "half") and not MIX, f"QWEN3_VL_LOWC_WSPLIT={WSPLIT!r}: trim or half (not with bf16 down rows)")
     for t in range(min(len(main), NBUF - 1)):
         issue(bufs[t % NBUF], *main[t], split=bool(WSPLIT))
-    for t in range(min(len(ovf), NOB)):
+    for t in range(0 if DYN else min(len(ovf), NOB)):
         issue(obufs[t], *ovf[t], qmap=_OQ)
 
     def tile(i):
@@ -661,6 +671,29 @@ def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6, fp8_gu_scale=None, fp8_dn
         down(wb, k0, ns, ps_g[i % 2], ps_t[i % 2])
         if kind == "o" and t + NOB < len(ovf):
             issue(obufs[t % NOB], *ovf[t + NOB], qmap=_OQ)
+
+    if DYN:
+        # 1 when this core's first overflow slot holds an expert (id < E), else 0
+        k1 = ovf[0][0]
+        kernel_assert(k1 >= NRAW, "dynamic overflow: the first overflow slot must read the skip row of ids")
+        fl = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
+        nisa.tensor_scalar(dst=fl, data=tb["ids"][1:2, k1 : k1 + 1], op0=nl.less, operand0=E)
+        nov = nisa.register_alloc()
+        nisa.register_load(nov, fl)
+
+        def _ovf_body(_it):
+            for b_ in obufs:
+                nisa.memset(b_, 0.0, engine=getattr(nisa.engine, _OMS))
+            for t in range(min(len(ovf), NOB)):
+                issue(obufs[t], *ovf[t], qmap=_OQ)
+            for t in range(len(ovf)):
+                wb_, k0_, ns_ = obufs[t % NOB], *ovf[t]
+                gate_up(wb_, ns_, ps_g[t % 2])
+                down(wb_, k0_, ns_, ps_g[t % 2], ps_t[t % 2])
+                if t + NOB < len(ovf):
+                    issue(obufs[t % NOB], *ovf[t + NOB], qmap=_OQ)
+
+        nl.fori_loop(0, nov, _ovf_body)
 
     out = nl.ndarray((T, H), dtype=x.dtype if OUT_BF16 else nl.float32, buffer=nl.shared_hbm)
     # the two slot parities: rows 64 .. 128 moved onto 0 .. 64 and added -> [32b + aT + t, j] = token t, column
