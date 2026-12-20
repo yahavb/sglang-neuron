@@ -121,6 +121,10 @@ NORM_RES_ENV = "QWEN3_VL_PREFILL_NORM_RES"
 # hands the normed rows to the next attention or MoE (the same bytes as the all-reduce; the sums can round in another
 # order, so not bit-identical)
 PREFILL_SP_ENV = "QWEN3_VL_PREFILL_SP"
+# QWEN3_VL_PREFILL_MOE_CHUNKS=n (opt-in, default 1): under PREFILL_SP the MoE runs on n row chunks of each rank's block,
+# each with its own all-gather and reduce-scatter, so one chunk's collectives can run during another chunk's experts
+# (per-token MoE: the same sums as one chunk)
+MOE_CHUNKS_ENV = "QWEN3_VL_PREFILL_MOE_CHUNKS"
 
 
 def vision_group(full):
@@ -531,6 +535,13 @@ class Qwen3VLMoeTextGraph(Qwen3MoeGraph):
                 raise ValueError("QWEN3_VL_PREFILL_SP: a prefill all-reduce outside the attention TP group")
             return nc.reduce_scatter(tp, tensor, dim=0)
 
+        chunks = int(os.environ.get(MOE_CHUNKS_ENV, "1") or 1)
+        if rows % chunks:
+            raise ValueError(f"{MOE_CHUNKS_ENV}={chunks} must divide this rank's {rows} prefill rows")
+        # the gathered rows of chunk c are rank r's rows [c * rows / chunks, (c + 1) * rows / chunks) for every r
+        real_chunks = (list(real.reshape(tp.world_size, chunks, rows // chunks).unbind(1)) if chunks > 1 else [])
+        real_chunks = [rc.reshape(-1) for rc in real_chunks]
+
         all_reduce_split = nc.all_reduce_split
         nc.all_reduce_split = scatter
         try:
@@ -538,8 +549,12 @@ class Qwen3VLMoeTextGraph(Qwen3MoeGraph):
                 xn = nc.all_gather(tp, layer.input_layernorm(res), dim=0)
                 h = layer.self_attn.prefill(xn, cos, sin, attn_metadata[layer.self_attn.name])
                 res = res + h
-                xn = nc.all_gather(tp, layer.post_attention_layernorm(res), dim=0)
-                h = layer.mlp(xn, real=real)
+                xr = layer.post_attention_layernorm(res)
+                if chunks == 1:
+                    h = layer.mlp(nc.all_gather(tp, xr, dim=0), real=real)
+                else:
+                    h = torch.cat([layer.mlp(nc.all_gather(tp, xc, dim=0), real=rc)
+                                   for xc, rc in zip(xr.chunk(chunks, dim=0), real_chunks)], dim=0)
                 if h.shape[0] != rows:
                     raise ValueError("QWEN3_VL_PREFILL_SP: the MoE did not reduce-scatter its output")
                 res = res + h
