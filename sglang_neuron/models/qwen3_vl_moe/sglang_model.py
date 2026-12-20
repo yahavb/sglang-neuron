@@ -526,19 +526,36 @@ class Qwen3VLMoeTextGraph(Qwen3MoeGraph):
         res = groups.shard_select(hidden, 0, tp)
         image = groups.shard_select(image, 0, tp) if DEEPSTACK_LAYERS else image
 
+        # QWEN3_VL_ABL_PREFILL (test only, wrong output): a comma set of boundary classes a layer drops, to time them:
+        # attn_cc / moe_cc, the attention's or the MoE's all-gather and reduce-scatter (a local repeat and a row
+        # slice instead); norm, the two RMSNorms (their input passes through)
+        abl = set(filter(None, os.environ.get("QWEN3_VL_ABL_PREFILL", "").split(",")))
+        site = {"now": None}
+
+        def gather(x, which):
+            site["now"] = which
+            if which + "_cc" in abl:
+                return x.repeat(tp.world_size, 1)
+            return nc.all_gather(tp, x, dim=0)
+
+        def norm(ln, x):
+            return x if "norm" in abl else ln(x)
+
         def scatter(group, tensor, pieces=1):
             if group is not tp:
                 raise ValueError("QWEN3_VL_PREFILL_SP: a prefill all-reduce outside the attention TP group")
+            if site["now"] and site["now"] + "_cc" in abl:
+                return tensor[:rows]
             return nc.reduce_scatter(tp, tensor, dim=0)
 
         all_reduce_split = nc.all_reduce_split
         nc.all_reduce_split = scatter
         try:
             for i, layer in enumerate(self.layers):
-                xn = nc.all_gather(tp, layer.input_layernorm(res), dim=0)
+                xn = gather(norm(layer.input_layernorm, res), "attn")
                 h = layer.self_attn.prefill(xn, cos, sin, attn_metadata[layer.self_attn.name])
                 res = res + h
-                xn = nc.all_gather(tp, layer.post_attention_layernorm(res), dim=0)
+                xn = gather(norm(layer.post_attention_layernorm, res), "moe")
                 h = layer.mlp(xn, real=real)
                 if h.shape[0] != rows:
                     raise ValueError("QWEN3_VL_PREFILL_SP: the MoE did not reduce-scatter its output")
