@@ -459,6 +459,9 @@ def _register() -> None:
     from sglang_neuron.managers import host_loop
 
     host_loop.register_hooks(HookRegistry, HookType.AROUND)
+    from sglang_neuron.managers import stream_after_launch
+
+    stream_after_launch.register_hooks(HookRegistry, HookType.AROUND)
     if policy.request_broadcast_shm and not policy.dp_identity:
         # under the DP identity its control fence owns the broadcast
         from sglang_neuron.distributed.request_broadcast import broadcast_reqs_with_message_queue

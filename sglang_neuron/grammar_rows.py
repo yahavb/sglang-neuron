@@ -30,6 +30,12 @@ def enabled() -> bool:
     return os.environ.get("SGLANG_NEURON_DEVICE_GRAMMAR_ROW_SPLIT", "0") == "1"
 
 
+def min_rows() -> int:
+    """SGLANG_NEURON_DEVICE_GRAMMAR_ROW_SPLIT_MIN_ROWS (default 2): a step of fewer grammar rows fills them on every
+    rank as before (one row has no work to share, and the barrier would only add the ranks' arrival skew)."""
+    return max(1, int(os.environ.get("SGLANG_NEURON_DEVICE_GRAMMAR_ROW_SPLIT_MIN_ROWS", "2")))
+
+
 class SharedGrammarRows:
     """One host's shared bitmask for ``size`` ranks, at most ``max_rows`` rows of ``words`` int32 words."""
 

@@ -1318,7 +1318,7 @@ class NeuronModelRuntime:
         if entries:
             from sglang_neuron import grammar_rows
 
-            if grammar_rows.enabled():
+            if grammar_rows.enabled() and rows >= grammar_rows.min_rows():
                 # SGLANG_NEURON_DEVICE_GRAMMAR_ROW_SPLIT=1: the host's TP ranks fill the rows together
                 shared = getattr(self, "_grammar_rows", None)
                 if shared is None:
