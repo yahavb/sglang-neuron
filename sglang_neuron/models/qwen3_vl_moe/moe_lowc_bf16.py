@@ -107,8 +107,15 @@ def tile_slots(T):
     return 4 if T <= 2 else 8
 
 
+# Test-only ablations (output wrong), read at trace time: QWEN3_VL_MOE_LOWC_ABL=gu1 runs only PE column tile 0's
+# gate/up matmuls (a quarter of them); wdma2 loads only the first half of each weight DMA's partitions.
+ABL = os.environ.get("QWEN3_VL_MOE_LOWC_ABL", "")
+
+
 def _wdma(dst, src, q):
     """Runtime-indexed weight DMA; unused slots carry an out-of-range expert id and are skipped."""
+    if ABL == "wdma2":
+        dst, src = dst[0:dst.shape[0] // 2], src[0:src.shape[0] // 2]
     if q == "pool":
         nisa.dma_copy(dst=dst, src=src, dge_mode=nisa.dge_mode.swdge, oob_mode=nisa.oob_mode.skip)
     else:
@@ -583,7 +590,7 @@ def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6, fp8_gu_scale=None, fp8_dn
                                    perf_mode=nisa.matmul_perf_mode.double_row, accumulate=(i > 0 or c > 0))
             return
         for h1 in range(H1):
-            for c in range(min(CT, ns)):
+            for c in range(1 if ABL == "gu1" else min(CT, ns)):
                 nj = len(range(c, ns, CT))
                 nisa.nc_matmul(ps[CW * c : CW * c + 2 * T, 0 : nj * W], xT[:, h1, :],
                                wb.ap(pattern=[[wb.shape[1] * WC, P], [CT * WC, nj], [1, W]], offset=c * WC + h1 * W),
