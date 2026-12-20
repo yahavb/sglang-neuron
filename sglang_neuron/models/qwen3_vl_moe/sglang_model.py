@@ -65,6 +65,19 @@ FUSED_ENV = "QWEN3_VL_MOE_FUSED_DECODE"
 # the routing filled (ops/moe/moe_cte_bf16.moe_experts_hybrid), from a second copy of the experts in that layout
 # (+1/TP of the experts' bytes per rank); the decode keeps its TP-sharded experts
 EP_PREFILL_ENV = "QWEN3_VL_MOE_EP_PREFILL"
+# opt-in, with EP_PREFILL_ENV: that copy of the experts in fp8 e4m3fn with one scale per output column (gate/up
+# [E / TP, 1, 2I], down [E / TP, 1, H], amax / 448), which the hybrid kernel upcasts per tile: half the expert bytes a
+# prefill reads (~3.6 -> 1.8 GB a rank) and half the copy's memory
+EP_PREFILL_FP8_ENV = "QWEN3_VL_MOE_EP_PREFILL_FP8"
+FP8_MAX = 448.0
+
+
+def fp8_cols(w: torch.Tensor, dim: int):
+    """(w in fp8 e4m3fn, its fp32 scales) with one scale per slice along every dim but ``dim`` (the reduced input
+    dimension): w ~= q * scale."""
+    w = w.float()
+    scale = (w.abs().amax(dim=dim, keepdim=True) / FP8_MAX).clamp_min(1e-12)
+    return (w / scale).to(torch.float8_e4m3fn), scale
 # opt-in on top of the fused decode: decode buckets of QWEN3_VL_MOE_LOWC_MIN_TOKENS (default 8) to 16 tokens run
 # moe_lowc_bf16 (each distinct expert loaded once for all tokens) instead of moe_block_tkg, from a packed copy of the
 # decode experts (+1.08x their bytes per rank); smaller buckets keep moe_block_tkg
@@ -257,12 +270,33 @@ class FusedExpertsMoE(SparseMoE):
         self.ep_local = self.num_experts // tp
         lo = self.attn_tp_group.rank_in_group * self.ep_local
         mine = slice(lo, lo + self.ep_local)
-        self.gate_up_ep = nn.Parameter(torch.empty(self.ep_local, hidden, 2, intermediate, dtype=DTYPE))
-        self.down_ep = nn.Parameter(torch.empty(self.ep_local, intermediate, hidden, dtype=DTYPE))
-        # [E, H, 2I] -> [E / TP, H, 2, I]; [E, I, H] -> [E / TP, I, H]
-        set_weight_loader(self.gate_up_ep, SafetensorsWeightLoader(transform=lambda sl, rank: torch.stack(
-            [sl[0][mine, :, :intermediate], sl[0][mine, :, intermediate:]], dim=2)))
-        set_weight_loader(self.down_ep, SafetensorsWeightLoader(transform=lambda sl, rank: sl[0][mine]))
+        self.ep_fp8 = os.environ.get(EP_PREFILL_FP8_ENV, "0") == "1"
+        wdt = torch.float8_e4m3fn if self.ep_fp8 else DTYPE
+        grad = {"requires_grad": False} if self.ep_fp8 else {}
+        self.gate_up_ep = nn.Parameter(torch.empty(self.ep_local, hidden, 2, intermediate, dtype=wdt), **grad)
+        self.down_ep = nn.Parameter(torch.empty(self.ep_local, intermediate, hidden, dtype=wdt), **grad)
+
+        def gate_up(sl):  # [E, H, 2I] -> [E / TP, H, 2, I]
+            return torch.stack([sl[0][mine, :, :intermediate], sl[0][mine, :, intermediate:]], dim=2)
+
+        if not self.ep_fp8:
+            set_weight_loader(self.gate_up_ep, SafetensorsWeightLoader(transform=lambda sl, rank: gate_up(sl)))
+            set_weight_loader(self.down_ep, SafetensorsWeightLoader(transform=lambda sl, rank: sl[0][mine]))
+            return
+        # fp8: a scale per output column, reduced over the input (H for gate/up, I for down)
+        set_weight_loader(self.gate_up_ep, SafetensorsWeightLoader(
+            transform=lambda sl, rank: fp8_cols(gate_up(sl), 1)[0]))
+        set_weight_loader(self.down_ep, SafetensorsWeightLoader(
+            transform=lambda sl, rank: fp8_cols(sl[0][mine], 1)[0]))
+        # [E / TP, 1, 2, I] -> [E / TP, 1, 2I] (gate columns, then up: the kernel's reshape to [E, 2, I]); [E / TP, 1, H]
+        self.gate_up_ep_scale = nn.Parameter(torch.empty(self.ep_local, 1, 2 * intermediate, dtype=torch.float32),
+                                             requires_grad=False)
+        self.down_ep_scale = nn.Parameter(torch.empty(self.ep_local, 1, hidden, dtype=torch.float32),
+                                          requires_grad=False)
+        set_weight_loader(self.gate_up_ep_scale, SafetensorsWeightLoader(
+            transform=lambda sl, rank: fp8_cols(gate_up(sl), 1)[1].reshape(self.ep_local, 1, 2 * intermediate)))
+        set_weight_loader(self.down_ep_scale, SafetensorsWeightLoader(
+            transform=lambda sl, rank: fp8_cols(sl[0][mine], 1)[1]))
 
     def _ep_prefill_forward(self, x, real):
         from sglang_neuron.ops.moe.moe_cte_bf16 import moe_experts_hybrid
@@ -281,8 +315,10 @@ class FusedExpertsMoE(SparseMoE):
         affinities = (hit.to(torch.float32) * weights.to(x.dtype).float().unsqueeze(-1)).sum(dim=1)
         if real is None:
             real = torch.ones(x.shape[0], dtype=torch.bool, device=x.device)
+        scales = ({"gate_up_scale": self.gate_up_ep_scale, "down_scale": self.down_ep_scale}
+                  if getattr(self, "ep_fp8", False) else {})
         out = moe_experts_hybrid(x, gate_up=self.gate_up_ep, down=self.down_ep,
-                                 affinities=affinities, top_k=self.top_k, padding_mask=real)
+                                 affinities=affinities, top_k=self.top_k, padding_mask=real, **scales)
         return neuron_collectives.all_reduce_split(self.attn_tp_group, out,
                                                    int(os.environ.get("SGLANG_NEURON_PREFILL_AR_PIECES", "1")))
 
@@ -328,6 +364,9 @@ class FusedExpertsMoE(SparseMoE):
                if self.lowc_fp8_col else {}),
             **({f"{dst}.gate_up_ep": [f"{src}.mlp.experts.gate_up_proj"],
                 f"{dst}.down_ep": f"{src}.mlp.experts.down_proj"} if self.ep_prefill else {}),
+            **({f"{dst}.gate_up_ep_scale": [f"{src}.mlp.experts.gate_up_proj"],
+                f"{dst}.down_ep_scale": f"{src}.mlp.experts.down_proj"}
+               if self.ep_prefill and getattr(self, "ep_fp8", False) else {}),
         }
 
 

@@ -163,11 +163,21 @@ def _moe_hybrid_bf16(conditions, hidden_states, expert_affinities_masked, gate_u
                                 down_proj_weight, token_position_to_id, block_to_expert)
 
 
+@nki.jit(mode="trace")
+def _moe_hybrid_fp8(conditions, hidden_states, expert_affinities_masked, gate_up_proj_weight, down_proj_weight,
+                    token_position_to_id, block_to_expert, gate_up_proj_scale, down_proj_scale):
+    with hybrid_weight_hwdge():
+        return _moe_hybrid_call(conditions, hidden_states, expert_affinities_masked, gate_up_proj_weight,
+                                down_proj_weight, token_position_to_id, block_to_expert,
+                                gate_up_proj_scale=gate_up_proj_scale, down_proj_scale=down_proj_scale)
+
+
 def _moe_hybrid_call(conditions, hidden_states, expert_affinities_masked, gate_up_proj_weight, down_proj_weight,
-                     token_position_to_id, block_to_expert):
+                     token_position_to_id, block_to_expert, gate_up_proj_scale=None, down_proj_scale=None):
     return _nki_hybrid(
         conditions, hidden_states, expert_affinities_masked, gate_up_proj_weight, down_proj_weight,
         block_size=HYBRID_BLOCK, token_position_to_id=token_position_to_id, block_to_expert=block_to_expert,
+        gate_up_proj_scale=gate_up_proj_scale, down_proj_scale=down_proj_scale,
         # every block in the dynamic loop: a chunk's real tokens may fill fewer than the static count (N - E)
         num_static_block=0,
         # the kernel skips an empty slot's token load; it does not support skipping weight loads
@@ -178,10 +188,19 @@ def _moe_hybrid_call(conditions, hidden_states, expert_affinities_masked, gate_u
 
 
 def moe_experts_hybrid(hidden: Tensor, *, gate_up: Tensor, down: Tensor, affinities: Tensor, top_k: int,
-                       padding_mask: Tensor) -> Tensor:
+                       padding_mask: Tensor, gate_up_scale: Optional[Tensor] = None,
+                       down_scale: Optional[Tensor] = None) -> Tensor:
     """moe_experts_blockwise's result from the hybrid kernel, which runs only the blocks the routing filled. Same
     arguments; the experts' sums accumulate in another order, so the bf16 result differs by rounding (rel. RMS about
-    0.4% against moe_experts_blockwise on random routing)."""
+    0.4% against moe_experts_blockwise on random routing). With fp8 e4m3fn gate_up / down, gate_up_scale
+    [E_local, 1, 2I] and down_scale [E_local, 1, H] (fp32, one a column) dequantize them: w = q * scale."""
+    fp8 = gate_up_scale is not None
+    if fp8 != (down_scale is not None):
+        raise ValueError("moe_experts_hybrid: fp8 experts take both gate_up_scale and down_scale")
+    if fp8 and not can_run_kernel(hidden):
+        e, h, _, i = gate_up.shape
+        gate_up = (gate_up.float() * gate_up_scale.reshape(e, 1, 2, i)).to(hidden.dtype)
+        down = (down.float() * down_scale).to(hidden.dtype)
     if not can_run_kernel(hidden):
         # the torch path's blocks are BLOCK_SIZE rows
         return moe_experts_blockwise(hidden, gate_up=gate_up, down=down, affinities=affinities, top_k=top_k,
@@ -193,9 +212,12 @@ def moe_experts_hybrid(hidden: Tensor, *, gate_up: Tensor, down: Tensor, affinit
     _check_validated(tokens, gate_up.shape[-1])
     # [N + 1]: the loop runs to the count of filled blocks; the last entry stays 0
     conditions = torch.cat([conditions, conditions.new_zeros(1)])
-    out = wrap_nki(_moe_hybrid_bf16)[get_logical_nc_config()](
-        conditions, hidden, affinities.to(hidden.dtype).reshape(-1, 1), gate_up, down, token_position_to_id,
-        block_to_expert.reshape(-1, 1))
+    args = (conditions, hidden, affinities.to(hidden.dtype).reshape(-1, 1), gate_up, down, token_position_to_id,
+            block_to_expert.reshape(-1, 1))
+    if fp8:
+        out = wrap_nki(_moe_hybrid_fp8)[get_logical_nc_config()](*args, gate_up_scale, down_scale)
+    else:
+        out = wrap_nki(_moe_hybrid_bf16)[get_logical_nc_config()](*args)
     return out[:, 0] if out.dim() == 3 else out
 
 
