@@ -108,7 +108,8 @@ def tile_slots(T):
 
 
 # Test-only ablations (output wrong), read at trace time: QWEN3_VL_MOE_LOWC_ABL=gu1 runs only PE column tile 0's
-# gate/up matmuls (a quarter of them); wdma2 loads only the first half of each weight DMA's partitions.
+# gate/up matmuls (a quarter of them); wdma2 loads only the first half of each weight DMA's partitions; col2 keeps
+# every gate/up matmul but streams half its moving columns (the per-column share of the gate/up PE time).
 ABL = os.environ.get("QWEN3_VL_MOE_LOWC_ABL", "")
 
 
@@ -592,8 +593,9 @@ def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6, fp8_gu_scale=None, fp8_dn
         for h1 in range(H1):
             for c in range(1 if ABL == "gu1" else min(CT, ns)):
                 nj = len(range(c, ns, CT))
-                nisa.nc_matmul(ps[CW * c : CW * c + 2 * T, 0 : nj * W], xT[:, h1, :],
-                               wb.ap(pattern=[[wb.shape[1] * WC, P], [CT * WC, nj], [1, W]], offset=c * WC + h1 * W),
+                WM = W // 2 if ABL == "col2" else W
+                nisa.nc_matmul(ps[CW * c : CW * c + 2 * T, 0 : nj * WM], xT[:, h1, :],
+                               wb.ap(pattern=[[wb.shape[1] * WC, P], [CT * WC, nj], [1, WM]], offset=c * WC + h1 * W),
                                tile_position=(0, CW * c), tile_size=(P, CW), accumulate=(h1 > 0))
 
     def down(wb, k0, ns, ps, pt):
