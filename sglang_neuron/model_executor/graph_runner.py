@@ -673,6 +673,13 @@ class NeuronModelRuntime:
         # are each decode shape's constants
         declared_direct = declared_direct or (self.graphs == "decode"
                                               and os.environ.get("SGLANG_NEURON_DECODE_DIRECT_SUBMIT", "0") == "1")
+        # SGLANG_NEURON_PREFILL_DIRECT_SUBMIT=1: the prefill graph family too, one direct submit a token bucket. Its calls
+        # differ between steps only in tensors (ids, positions, slots, tables, the prior length, the image rows); the
+        # bucket's segment size and the other arguments are its shape's constants, and a call that differs takes the
+        # full path (backend.direct_submit)
+        prefill_direct = (self.graphs == "prefill"
+                          and os.environ.get("SGLANG_NEURON_PREFILL_DIRECT_SUBMIT", "0") == "1")
+        declared_direct = declared_direct or prefill_direct
         if self.disaggregated_decode or declared_direct:
             # Every step re-evaluates dynamo's guards over a kwargs tree with one metadata dict per layer. A decode
             # role's calls differ between steps only in tensors, so keeping the tensor guards loses no check that
@@ -709,7 +716,8 @@ class NeuronModelRuntime:
 
             self.direct_submit = direct_submit.for_runtime(
                 self.execution_model, guard_filter_fn=guard_filter_fn, shapes=shapes,
-                name="megakernel decode graph" if getattr(self, "megakernel_direct_submit", False) else "decode graph",
+                name=("megakernel decode graph" if getattr(self, "megakernel_direct_submit", False)
+                      else "prefill graph" if prefill_direct else "decode graph"),
                 key=direct_submit.shape_and_table_key)
         # a direct step's execution is a model execution of the program-switch fence like a compiled call's (a direct
         # step calls no compiled graph, so it enters the fence's model call itself): on an aggregated server a prefill
@@ -1375,7 +1383,7 @@ class NeuronModelRuntime:
         s0 = time.time_ns() if tr is not None else 0
         # a bound direct step: the executor's inputs built from the step's kwargs (None: the full call path, which the
         # direct submit observes while it binds and in its shadow steps)
-        direct = getattr(self, "direct_submit", None) if phase == "decode" else None
+        direct = getattr(self, "direct_submit", None) if phase in ("decode", "prefill") else None
         flat = direct.plan(kwargs) if direct is not None else None
         # a direct step calls no compiled graph, so it has nothing to recompile
         with DynamicGradMode(), (
