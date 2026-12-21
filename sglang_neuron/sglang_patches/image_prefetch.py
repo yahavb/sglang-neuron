@@ -59,7 +59,10 @@ def _image_urls(request):
                 yield url
 
 
-def _work(url, snapshot_future, image_future, decode):
+def _work(url, snapshot_future, image_future, decode, rid=None):
+    from sglang_neuron.tool_stream import _ev
+
+    _ev(rid, "jpg0")
     try:
         from sglang.srt.multimodal.cache import identity
 
@@ -75,6 +78,7 @@ def _work(url, snapshot_future, image_future, decode):
         image_future.set_result(decode(snapshot.data))
     except BaseException:
         image_future.set_result(None)
+    _ev(rid, "jpg1")
 
 
 def prefetch(request, decode) -> None:
@@ -93,7 +97,7 @@ def prefetch(request, decode) -> None:
         snapshot_future = concurrent.futures.Future()
         image_future = concurrent.futures.Future()
         _put(_by_url, url, snapshot_future)
-        _pool.submit(_work, url, snapshot_future, image_future, decode)
+        _pool.submit(_work, url, snapshot_future, image_future, decode, getattr(request, "rid", None))
 
 
 def take_snapshot(source):

@@ -271,9 +271,13 @@ class VisionEncoder:
             if mm is None or getattr(req, "_neuron_vision_early", False):
                 continue
             req._neuron_vision_early = True
+            from sglang_neuron.tool_stream import _ev
+
+            _ev(getattr(req, "rid", None), "vis0")
             for item in image_items(mm):
                 if getattr(item, "feature", None) is not None and getattr(item, "hash", None) is not None:
                     self.rows_for(item)
+            _ev(getattr(req, "rid", None), "vis1")
 
     def install_early(self) -> None:
         """Hook the scheduler's request intake (QWEN3_VL_VISION_EARLY=1) so this encoder runs new images there."""
