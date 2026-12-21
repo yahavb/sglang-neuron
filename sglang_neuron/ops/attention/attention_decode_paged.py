@@ -157,7 +157,10 @@ def _attention_headsplit(X, W_qkv_a, W_qkv_b, bias_qkv, q_norm, k_norm, norm_eps
     out = nl.ndarray((2, H), dtype=X.dtype, buffer=nl.shared_hbm)
     qk_norm = q_norm is not None
     W_qkv, W_out = (W_qkv_a, W_out_a) if s == 0 else (W_qkv_b, W_out_b)
-    with attn_hwdge.maybe(), _one_core_view():
+    from sglang_neuron.ops.attention import attn_hs_fast
+
+    fast = attn_hs_fast.hs_fast(out[s:s + 1, :]) if attn_hs_fast.enabled() else contextlib.nullcontext()
+    with attn_hwdge.maybe(), fast as fast_state, _one_core_view():
         res = attention_block_tkg(
             X=X, X_hidden_dim_actual=None, rmsnorm_X_enabled=rms_gamma is not None, rmsnorm_X_eps=rms_eps,
             rmsnorm_X_gamma=rms_gamma, W_qkv=W_qkv, bias_qkv=bias_qkv, quantization_type_qkv=QuantizationType.NONE,
@@ -172,6 +175,11 @@ def _attention_headsplit(X, W_qkv_a, W_qkv_b, bias_qkv, q_norm, k_norm, norm_eps
             transposed_out=False, out_in_sb=True, softmax_scale=softmax_scale, pos_ids=pos_ids,
             max_context_len=max_context_len)
     o = res[0]
+    if fast_state is not None and fast_state["used"]:
+        # QWEN3_VL_MOE_ATTN_HS_FAST's output projection stored row s itself
+        print(f"KMM attention headsplit traced: core {s} of {nc}, output stored by the projection",
+              file=sys.stderr, flush=True)
+        return out, K_cache, V_cache
     print(f"KMM attention headsplit traced: core {s} of {nc}, output {tuple(o.shape)} in {o.buffer}",
           file=sys.stderr, flush=True)
     nisa.dma_copy(dst=out[s : s + 1, :], src=o.reshape((1, H)) if tuple(o.shape) != (1, H) else o)
