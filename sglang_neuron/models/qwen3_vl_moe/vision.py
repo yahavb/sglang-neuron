@@ -38,6 +38,12 @@ SP_ENV = "QWEN3_VL_VISION_SP"
 # still run the same programs in the same order. The rows stay cached for the prefill (EARLY_CACHE_ENTRIES images).
 EARLY_ENV = "QWEN3_VL_VISION_EARLY"
 EARLY_CACHE_ENTRIES = 32
+# QWEN3_VL_VISION_BATCH=<n> (n >= 2; with QWEN3_VL_VISION_SP and QWEN3_VL_VISION_EARLY): a second tower graph takes n
+# images in one call. When the scheduler takes in two or more new images at once (a burst of image requests), they run
+# n at a time instead of one call each (a part-filled call is padded with zero images; a lone image takes the one-image
+# graph). Each rank holds its block of rows of every image and attention stays within an image, so every image's rows
+# are the one-image graph's; warmup checks that bit for bit on random images and turns the batch off if they differ.
+BATCH_ENV = "QWEN3_VL_VISION_BATCH"
 # the image processor's normalization (Qwen3-VL's preprocessor_config: image_mean = image_std = 0.5 per channel), for
 # uint8 features (sglang_patches/qwen3_vl_image_size.py, QWEN3_VL_PIXELS_U8)
 U8_NORM = (0.5, 0.5)
@@ -92,8 +98,14 @@ class VisionEncoder:
         self.module_group = tp_group
         self.module = NeuronQwen3VLVisionModel(vc, dtype=dtype, tp_group=tp_group)
         self.compiled = None
+        self.compiled_batch = None
+        self.batch = int(os.environ.get(BATCH_ENV, "0") or 0)
+        if self.batch >= 2 and not self.sp:
+            logger.warning("%s=%d needs %s=1; the batched tower is off", BATCH_ENV, self.batch, SP_ENV)
+            self.batch = 0
         self.device = None
         self._host_inputs = None
+        self._batch_inputs = None
         self._zeros = None
         self._cache = OrderedDict()
 
@@ -130,7 +142,18 @@ class VisionEncoder:
                 sin = self._rows(inputs[3], lo, n, dim=0)
                 inputs = [idx, wts, cos, sin]
             self._host_inputs = [x.to(self.device) for x in inputs]
+            self._host_cpu = inputs
         return self._host_inputs
+
+    def _inputs_batch(self):
+        """The batched graph's tower inputs: this rank's rows of every image, image after image."""
+        if self._batch_inputs is None:
+            self._inputs()
+            n = self.batch
+            idx, wts, cos, sin = self._host_cpu
+            self._batch_inputs = [x.to(self.device) for x in (idx.repeat(1, n), wts.repeat(1, n),
+                                                                 cos.repeat(n, 1), sin.repeat(n, 1))]
+        return self._batch_inputs
 
     @staticmethod
     def _rows(x, lo, n, dim, fill=0.0):
@@ -157,6 +180,47 @@ class VisionEncoder:
         probs = torch.softmax(scores, dim=-1).to(x.dtype)
         out = torch.einsum("hsn,nhd->shd", probs, v).reshape(rows, heads * dim)
         return torch.matmul(out, attn.proj.weight) + attn.proj.bias
+
+    def _sp_attention_batch(self, attn, x, cos, sin):
+        """``_sp_attention`` over ``self.batch`` images: the rank's rows of each image, attention within each."""
+        import torch.distributed._functional_collectives as funcol
+        from transformers.models.qwen3_vl.modeling_qwen3_vl import apply_rotary_pos_emb_vision
+
+        n, per = self.batch, self.sp_rows
+        rows, heads, dim = x.shape[0], attn.num_heads, attn.head_dim
+        qkv = torch.matmul(x, attn.qkv.weight) + attn.qkv.bias
+        q, k, v = qkv.view(rows, 3, heads, dim).unbind(1)
+        q, k = apply_rotary_pos_emb_vision(q, k, cos, sin)
+        kv = torch.cat([k.to(x.dtype), v], dim=-1).reshape(rows, heads * 2 * dim).contiguous()
+        kv = funcol.all_gather_tensor(kv, 0, self.tp_group).view(self.sp_size, n, per, heads * 2 * dim)
+        kv = kv.transpose(0, 1).reshape(n, self.sp_size * per, heads, 2 * dim)[:, :self.patches]
+        k, v = kv[..., :dim], kv[..., dim:]
+        qb = q.to(x.dtype).view(n, per, heads, dim)
+        scores = torch.einsum("bshd,bnhd->bhsn", qb, k).float() * attn.scale
+        probs = torch.softmax(scores, dim=-1).to(x.dtype)
+        out = torch.einsum("bhsn,bnhd->bshd", probs, v).reshape(rows, heads * dim)
+        return torch.matmul(out, attn.proj.weight) + attn.proj.bias
+
+    def _batch_forward(self, pixel_values, pos_indices, pos_weights, cos, sin):
+        """``self.batch`` images: one ``[rows + 1, width]`` output per image, as ``_forward``'s."""
+        import torch.distributed._functional_collectives as funcol
+
+        m, n = self.module, self.batch
+        hidden = m.patch_embed(pixel_values)
+        pos = (m.pos_embed(pos_indices.long()) * pos_weights[..., None]).sum(0)
+        hidden = hidden + pos.to(hidden.dtype)
+        features = []
+        for layer_idx, block in enumerate(m.blocks):
+            hidden = hidden + self._sp_attention_batch(block.attn, block.norm1(hidden), cos, sin)
+            hidden = hidden + block.mlp(block.norm2(hidden))
+            if layer_idx in m.deepstack_visual_indexes:
+                features.append(m.deepstack_merger_list[m.deepstack_visual_indexes.index(layer_idx)](hidden))
+        local = torch.cat([m.merger(hidden)] + features, dim=-1).contiguous()
+        merged = self.sp_rows // self.vision_config.spatial_merge_size ** 2
+        full = funcol.all_gather_tensor(local, 0, self.tp_group).view(self.sp_size, n, merged, local.shape[-1])
+        full = full.transpose(0, 1).reshape(n, self.sp_size * merged, local.shape[-1])[:, :self.rows]
+        zero = full.new_zeros(1, full.shape[-1])
+        return tuple(torch.cat([full[i], zero], dim=0) for i in range(n))
 
     def _sp_forward(self, pixel_values, pos_indices, pos_weights, cos, sin):
         import torch.distributed._functional_collectives as funcol
@@ -202,6 +266,64 @@ class VisionEncoder:
             out.cpu()
         logger.info("Qwen3-VL vision tower compiled and warmed in %.1fs: output %s", time.time() - t0,
                     tuple(out.shape))
+        if self.batch >= 2:
+            self._compile_batch(compiler_args)
+
+    def _compile_batch(self, compiler_args) -> None:
+        """Compile the n-image graph and check it against the one-image graph on random images, bit for bit."""
+        import time
+
+        from sglang_neuron.backend import stack
+        from sglang_neuron.model_executor import program_fence
+        from sglang_neuron.model_executor.graph_runner import _NO_EAGER_FALLBACK
+
+        compiled = torch.compile(self._batch_forward, backend=stack.compile_backend_name(), fullgraph=True,
+                                 dynamic=False, options=dict(_NO_EAGER_FALLBACK))
+        self.compiled_batch = program_fence.wrap_compiled(compiled, programs=2)
+        t0 = time.time()
+        vc = self.vision_config
+        gen = torch.Generator().manual_seed(1234)
+        shape = (self.patches, vc.in_channels, vc.patch_size, vc.patch_size)
+        images = [torch.randint(0, 256, shape, generator=gen, dtype=torch.uint8) for _ in range(self.batch)]
+        with stack.compile_scope(compiler_args):
+            batched = [x.cpu() for x in self.run_many(images)]
+            # the last slot of a part-filled call is a padded image: check a call of one real image too
+            part = [x.cpu() for x in self.run_many(images[:1])]
+            single = [self.run(x).cpu() for x in images]
+        same = all(torch.equal(a, b) for a, b in zip(batched, single)) and torch.equal(part[0], single[0])
+        diff = max(float((a.float() - b.float()).abs().max()) for a, b in zip(batched, single))
+        logger.info("Qwen3-VL vision tower, %d images a call: compiled and checked in %.1fs; rows identical to the "
+                    "one-image graph: %s (max abs diff %.3g)", self.batch, time.time() - t0, same, diff)
+        if not same:
+            logger.error("%s=%d: the batched tower's rows differ from the one-image graph's; batching off",
+                         BATCH_ENV, self.batch)
+            self.compiled_batch = None
+            self.batch = 0
+
+    def run_many(self, features: list) -> list:
+        """The rows of up to ``self.batch`` images (uint8 patches) in one call of the batched graph."""
+        import time
+
+        n = self.batch
+        if not 1 <= len(features) <= n:
+            raise ValueError(f"run_many takes 1..{n} images, not {len(features)}")
+        t0 = time.perf_counter()
+        parts = [self._u8_rows(f) for f in features]
+        pad = parts[0].new_zeros(parts[0].shape)
+        pv = torch.cat(parts + [pad] * (n - len(parts)), dim=0).to(self.device)
+        with torch.no_grad():
+            outs = self.compiled_batch(pv, *self._inputs_batch())
+        if os.environ.get(TIMING_ENV, "0") == "1":
+            outs[-1][-1, :1].cpu()
+            logger.info("[neuron] Qwen3-VL vision tower, %d images in a %d-image call: %.2f ms (upload + graph)",
+                        len(features), n, (time.perf_counter() - t0) * 1e3)
+        return list(outs[:len(features)])
+
+    def _batchable(self, item) -> bool:
+        vc = self.vision_config
+        f = getattr(item, "feature", None)
+        return (isinstance(f, torch.Tensor) and f.dtype == torch.uint8 and tuple(f.shape) == (
+            self.patches, vc.in_channels, vc.patch_size, vc.patch_size) and getattr(item, "hash", None) is not None)
 
     def _u8_rows(self, pixels: torch.Tensor) -> torch.Tensor:
         """The tower's input rows of uint8 patches ``[patches, C, P, P]`` (QWEN3_VL_PIXELS_U8): this rank's rows only
@@ -266,17 +388,41 @@ class VisionEncoder:
 
     def run_waiting(self, scheduler) -> None:
         """Run the tower for the images of the scheduler's waiting requests not run yet (QWEN3_VL_VISION_EARLY)."""
+        from sglang_neuron.tool_stream import _ev
+
+        new = []
         for req in getattr(scheduler, "waiting_queue", None) or ():
             mm = getattr(req, "multimodal_inputs", None)
             if mm is None or getattr(req, "_neuron_vision_early", False):
                 continue
             req._neuron_vision_early = True
-            from sglang_neuron.tool_stream import _ev
-
+            new.append((req, [item for item in image_items(mm) if getattr(item, "feature", None) is not None
+                              and getattr(item, "hash", None) is not None]))
+        if not new:
+            return
+        for req, _ in new:
             _ev(getattr(req, "rid", None), "vis0")
-            for item in image_items(mm):
-                if getattr(item, "feature", None) is not None and getattr(item, "hash", None) is not None:
-                    self.rows_for(item)
+        if self.compiled_batch is not None:
+            # the new images not cached yet, each once, in queue order; n at a time
+            todo, seen = [], set()
+            for _, items in new:
+                for item in items:
+                    if item.hash not in self._cache and item.hash not in seen and self._batchable(item):
+                        seen.add(item.hash)
+                        todo.append(item)
+            if len(todo) >= 2:
+                for lo in range(0, len(todo), self.batch):
+                    group = todo[lo:lo + self.batch]
+                    if len(group) == 1:
+                        self.rows_for(group[0])
+                        continue
+                    for item, out in zip(group, self.run_many([item.feature for item in group])):
+                        self._cache[item.hash] = out
+                while len(self._cache) > CACHE_ENTRIES:
+                    self._cache.popitem(last=False)
+        for req, items in new:
+            for item in items:
+                self.rows_for(item)
             _ev(getattr(req, "rid", None), "vis1")
 
     def install_early(self) -> None:
