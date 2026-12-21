@@ -31,6 +31,10 @@ KNOBS: dict = {
     "SGLANG_NEURON_SAMPLER_GREEDY_TAIL_MAX_ROWS": CONFIG,
     # a PD prefill streams each streamed request's first token while its KV moves (sglang_patches/pd_prefill_first_token)
     "SGLANG_NEURON_PD_PREFILL_FIRST_TOKEN": CONFIG,
+    # short requests (max_new_tokens <= N) first in the waiting queue, and the hold of long prefills while one decodes
+    # (sglang_patches/short_request_first)
+    "SGLANG_NEURON_SHORT_FIRST": CONFIG,
+    "SGLANG_NEURON_SHORT_HOLD_MS": CONFIG,
     # GPT-OSS's expert numeric format (models/gpt_oss/config.expert_format)
     "SGLANG_NEURON_GPT_OSS_EXPERTS": CONFIG,
     # GLM-5.2 (models/glm52): the decode's weight store, the prefill's MTP rows for a drafting decode, the decode

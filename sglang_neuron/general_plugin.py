@@ -425,6 +425,10 @@ def _register() -> None:
                           HookType.AROUND)
     HookRegistry.register("sglang.srt.managers.schedule_policy.PrefillAdder.preempt_to_schedule",
                           _preempt_only_for_an_admitted_request, HookType.AROUND)
+    # opt-in: short requests first, and long prefills held while one decodes (SGLANG_NEURON_SHORT_FIRST)
+    from sglang_neuron.sglang_patches import short_request_first
+
+    short_request_first.register(HookRegistry, HookType.AROUND)
     from sglang_neuron.sglang_patches import chunk_keyed_tree, decode_graph_buckets, prefill_chunk_grid
 
     prefill_chunk_grid.register(HookRegistry, HookType.AROUND, HookType.REPLACE)
