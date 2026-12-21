@@ -925,9 +925,11 @@ class NeuronModelRuntime:
             n = md.batch_size if md is not None else int(fb.batch_size)
             target = max(n, group_max) if synced else n
             context = None
+            bucket = self.buckets.seqs_bucket(max(target, 1))
             if len(self.buckets.decode_contexts) > 1 and md is not None and n:
                 context = self.buckets.decode_context(int(md.seq_lens[:n].max()))
-            return StepPlan("decode", "decode", self.buckets.seqs_bucket(max(target, 1)), context)
+                context = self._greedy_tail_context(fb, n, bucket, context)
+            return StepPlan("decode", "decode", bucket, context)
         # extend
         if synced and group_phase != "prefill":
             raise RuntimeError("DP ranks disagree on phase this step (this rank: prefill, group: decode)")
@@ -1228,7 +1230,7 @@ class NeuronModelRuntime:
 
         if self.sampler_mode in DRAWING_MODES:
             out.update(self._sampling_inputs(md, n, padded_reqs, temperatures, seeds, dev, filters))
-            if self._greedy_tail_step(md, n, temperatures, padded_reqs):
+            if self._greedy_tail_step(md, n, temperatures, padded_reqs, context):
                 # the greedy-tail program's marker is the temperatures' shape, [rows, 1] (models/host.py): the
                 # compiled graph's guards are tensor guards, so the two programs differ in an input's shape, not in
                 # which inputs a step passes
@@ -1245,7 +1247,25 @@ class NeuronModelRuntime:
         step's own inputs in one upload_many; none here."""
         return {}
 
-    def _greedy_tail_step(self, md, n: int, temperatures, rows: int) -> bool:
+    def _greedy_tail_context(self, fb, n: int, bucket: int, context: int) -> int:
+        """SGLANG_NEURON_SAMPLER_GREEDY_TAIL_CONTEXTS: an all-greedy decode step of a batch bucket above 7 rows whose
+        context has no greedy-tail program runs over the next larger context that has one (same tokens: a wider block
+        table of the same pages), so it still takes the greedy tail. Any other step keeps its context."""
+        from sglang_neuron import sampling
+
+        if (self.sampler_mode != "topk_topp" or not sampling.greedy_tail() or bucket <= 7
+                or bucket > sampling.greedy_tail_max_rows() or sampling.greedy_tail_contexts() is None
+                or sampling.greedy_tail_shape(bucket, context)):
+            return context
+        larger = [c for c in self.buckets.decode_contexts if c > context and sampling.greedy_tail_shape(bucket, c)]
+        if not larger:
+            return context
+        tt = _effective_temperatures(fb)
+        if tt is None or tt.numel() < n or bool((tt[:n] > 0).any()):
+            return context
+        return larger[0]
+
+    def _greedy_tail_step(self, md, n: int, temperatures, rows: int, context=None) -> bool:
         """SGLANG_NEURON_SAMPLER_GREEDY_TAIL (sampling.greedy_tail): a topk_topp decode step whose real rows are all
         greedy (temperature 0 after _effective_temperatures) passes its temperatures as [rows, 1], so it runs the decode
         program whose tail is the greedy sampler. The warm-up warms that program beside the drawing one (_warm_shapes);
@@ -1259,11 +1279,10 @@ class NeuronModelRuntime:
             return True
         if temperatures is None or n <= 0:
             return False
-        if sampling.greedy_tail_contexts() is not None:
-            context = (self.buckets.decode_context(int(md.seq_lens[:n].max()))
-                       if len(self.buckets.decode_contexts) > 1 else self.buckets.decode_contexts[-1])
-            if not sampling.greedy_tail_shape(rows, context):
-                return False
+        # the step's context (plan_step; _greedy_tail_context may have widened it): a shape without a greedy-tail
+        # program keeps the drawing one
+        if not sampling.greedy_tail_shape(rows, context if context is not None else self.buckets.decode_contexts[-1]):
+            return False
         tt = temperatures.to("cpu", torch.float32).reshape(-1)[:n]
         return tt.numel() == n and not bool((tt > 0).any())
 
