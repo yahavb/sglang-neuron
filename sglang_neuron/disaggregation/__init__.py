@@ -116,6 +116,11 @@ def register_hooks(registry, hook_type) -> None:
     if policy.role == "prefill":
         # the sender's transfer worker, which waits for its WRITEs
         nixl_await_poll.register(registry, replace)
+        from sglang_neuron.sglang_patches import nixl_replicated_kv_heads
+
+        if nixl_replicated_kv_heads.enabled():
+            # a decode of a larger TP when both replicate the KV heads (opt-in)
+            nixl_replicated_kv_heads.register(registry, around)
     nixl_decode_listener.register(registry, replace)
     pd_decode_kv_quarantine.register(registry, replace)
     if policy.role == "decode":
