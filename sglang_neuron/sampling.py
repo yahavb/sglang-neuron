@@ -382,6 +382,15 @@ def _tempered_scores(logits, rank, vocabulary_size, temperatures, row_keys):
 _TILE_P = 128
 
 
+def greedy_tail() -> bool:
+    """SGLANG_NEURON_SAMPLER_GREEDY_TAIL=1 (default off, topk_topp): a decode step whose rows are all greedy runs a
+    second decode program per shape whose tail is greedy_sharded_logits, the tokens topk_topp's temperature-0 rows take
+    (the smallest id among the maxima; logprobs to fp32 rounding), without the Gumbel noise, the filter pool and its
+    larger gather. Costs one more decode program per shape (compile and load) and a program-switch fence whenever a
+    batch turns all-greedy or sampled."""
+    return os.environ.get("SGLANG_NEURON_SAMPLER_GREEDY_TAIL", "0") == "1"
+
+
 def sampler_tiled() -> bool:
     """SGLANG_NEURON_SAMPLER_TILED=1 (default off): topk_topp's shard-local stage (padded-vocabulary mask, Gumbel
     noise, tempered scores, the shard's best score, its token and raw logit, the log-normalizers) runs on the shard

@@ -28,6 +28,7 @@ KNOBS: dict = {
     "SGLANG_NEURON_SAMPLED_DECODE_O2": CONFIG,
     "SGLANG_NEURON_SAMPLER_TILED": CONFIG,
     "SGLANG_NEURON_SAMPLER_STATIC_PAD": CONFIG,
+    "SGLANG_NEURON_SAMPLER_GREEDY_TAIL": CONFIG,
     # GPT-OSS's expert numeric format (models/gpt_oss/config.expert_format)
     "SGLANG_NEURON_GPT_OSS_EXPERTS": CONFIG,
     # GLM-5.2 (models/glm52): the decode's weight store, the prefill's MTP rows for a drafting decode, the decode
