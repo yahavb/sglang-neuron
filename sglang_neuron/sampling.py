@@ -391,6 +391,12 @@ def greedy_tail() -> bool:
     return os.environ.get("SGLANG_NEURON_SAMPLER_GREEDY_TAIL", "0") == "1"
 
 
+def greedy_tail_max_rows() -> int:
+    """SGLANG_NEURON_SAMPLER_GREEDY_TAIL_MAX_ROWS (default 7): the largest decode batch bucket that gets the greedy-tail
+    program; larger buckets keep the drawing program for all-greedy steps too."""
+    return int(os.environ.get("SGLANG_NEURON_SAMPLER_GREEDY_TAIL_MAX_ROWS", "7"))
+
+
 def sampler_tiled() -> bool:
     """SGLANG_NEURON_SAMPLER_TILED=1 (default off): topk_topp's shard-local stage (padded-vocabulary mask, Gumbel
     noise, tempered scores, the shard's best score, its token and raw logit, the log-normalizers) runs on the shard
