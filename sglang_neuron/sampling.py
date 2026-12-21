@@ -400,6 +400,14 @@ def greedy_tail_contexts():
     return frozenset(int(x) for x in v.split(",") if x.strip()) if v.strip() else None
 
 
+def greedy_tail_dropped(rows: int, context: int) -> bool:
+    """SGLANG_NEURON_SAMPLER_GREEDY_TAIL_DROP_CONTEXTS (default unset): decode contexts whose drawing program is left out
+    for batch buckets above 7 rows when the greedy tail is on (comma separated); such steps run over the next larger
+    context."""
+    v = os.environ.get("SGLANG_NEURON_SAMPLER_GREEDY_TAIL_DROP_CONTEXTS", "")
+    return rows > 7 and v.strip() != "" and context in {int(x) for x in v.split(",") if x.strip()}
+
+
 def greedy_tail_shape(rows: int, context: int) -> bool:
     """Whether the decode shape of ``rows`` batch rows over ``context`` has a greedy-tail program."""
     ctxs = greedy_tail_contexts()

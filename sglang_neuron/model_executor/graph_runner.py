@@ -733,25 +733,16 @@ class NeuronModelRuntime:
         if self.graphs == "prefill":
             shapes += [("prefill", tb, None) for tb in self.buckets.prefill_token_buckets]
         else:
-            shapes += [("decode", bs, c) for bs in self.buckets.num_seqs_buckets for c in self.buckets.decode_contexts]
+            shapes += [("decode", bs, c) for bs in self.buckets.num_seqs_buckets for c in self.buckets.decode_contexts
+                       if not self._dropped_decode_shape(bs, c)]
             from sglang_neuron import sampling
 
             if getattr(self, "sampler_mode", None) == "topk_topp" and sampling.greedy_tail():
-                # SGLANG_NEURON_SAMPLER_GREEDY_TAIL: each decode shape's program for all-greedy steps
-                # (batch buckets up to SGLANG_NEURON_SAMPLER_GREEDY_TAIL_MAX_ROWS: a 13-row one next to the rest
-                # failed its warm-up with NRT 1004, as other extra programs beside the 13-row graph do)
-                tail = [(GREEDY_TAIL_KIND, bs, c) for bs in self.buckets.num_seqs_buckets
-                        for c in self.buckets.decode_contexts if sampling.greedy_tail_shape(bs, c)]
-                order = os.environ.get("SGLANG_NEURON_SAMPLER_GREEDY_TAIL_WARM_ORDER", "after")
-                if order == "twin":  # each greedy-tail program right after its drawing twin
-                    shapes = [s for d in shapes for s in [d] + [t for t in tail if t[1:] == d[1:]]]
-                elif order == "first":  # the greedy-tail programs before the drawing ones
-                    shapes = tail + shapes
-                elif order == "desc":  # largest batch bucket first, each greedy-tail program after its twin
-                    shapes = [s for d in sorted(shapes, key=lambda x: (-x[1], x[2]))
-                              for s in [d] + [t for t in tail if t[1:] == d[1:]]]
-                else:
-                    shapes += tail
+                # SGLANG_NEURON_SAMPLER_GREEDY_TAIL: each decode shape's program for all-greedy steps (sampling.
+                # greedy_tail_shape: batch buckets up to SGLANG_NEURON_SAMPLER_GREEDY_TAIL_MAX_ROWS, and above 7 rows
+                # only over SGLANG_NEURON_SAMPLER_GREEDY_TAIL_CONTEXTS)
+                shapes += [(GREEDY_TAIL_KIND, bs, c) for bs in self.buckets.num_seqs_buckets
+                           for c in self.buckets.decode_contexts if sampling.greedy_tail_shape(bs, c)]
         return shapes
 
     def warmup_all(self):
@@ -929,6 +920,7 @@ class NeuronModelRuntime:
             if len(self.buckets.decode_contexts) > 1 and md is not None and n:
                 context = self.buckets.decode_context(int(md.seq_lens[:n].max()))
                 context = self._greedy_tail_context(fb, n, bucket, context)
+                context = self._undropped_context(fb, n, bucket, context)
             return StepPlan("decode", "decode", bucket, context)
         # extend
         if synced and group_phase != "prefill":
@@ -1246,6 +1238,32 @@ class NeuronModelRuntime:
         """A subclass's per-step decode inputs as host tensors (graph argument name -> tensor), uploaded with the
         step's own inputs in one upload_many; none here."""
         return {}
+
+    def _dropped_decode_shape(self, bucket: int, context: int) -> bool:
+        """SGLANG_NEURON_SAMPLER_GREEDY_TAIL_DROP_CONTEXTS (sampling.greedy_tail_dropped): a drawing decode shape above
+        7 rows that the greedy tail leaves out, so its greedy-tail programs fit beside the rest (more than two 13-row
+        programs of the 2048 / 4096 kind next to the 13-row 32768 one fail their first run)."""
+        from sglang_neuron import sampling
+
+        return (getattr(self, "sampler_mode", None) == "topk_topp" and sampling.greedy_tail()
+                and sampling.greedy_tail_dropped(bucket, context))
+
+    def _undropped_context(self, fb, n: int, bucket: int, context: int) -> int:
+        """A step whose (bucket, context) program was left out (_dropped_decode_shape) runs over the next larger
+        context that has its program: the greedy-tail one when the step is all greedy, else the drawing one."""
+        from sglang_neuron import sampling
+
+        if not self._dropped_decode_shape(bucket, context):
+            return context
+        tt = _effective_temperatures(fb)
+        greedy = (bucket <= sampling.greedy_tail_max_rows() and tt is not None and tt.numel() >= n
+                  and not bool((tt[:n] > 0).any()))
+        if greedy and sampling.greedy_tail_shape(bucket, context):
+            return context
+        for c in self.buckets.decode_contexts:
+            if c > context and not self._dropped_decode_shape(bucket, c):
+                return c
+        return context
 
     def _greedy_tail_context(self, fb, n: int, bucket: int, context: int) -> int:
         """SGLANG_NEURON_SAMPLER_GREEDY_TAIL_CONTEXTS: an all-greedy decode step of a batch bucket above 7 rows whose
