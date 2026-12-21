@@ -443,6 +443,16 @@ class VisionEncoder:
 
         process_input_requests._neuron_vision_early = True
         Scheduler.process_input_requests = process_input_requests
+        # a split-serving prefill server moves a request into the waiting queue after its bootstrap, later in the same
+        # loop pass, and schedules it at once: run the queue's new images there, before the batch is built (all the
+        # requests bootstrapped in that pass together, for QWEN3_VL_VISION_BATCH)
+        pick = getattr(Scheduler, "get_next_disagg_prefill_batch_to_run", None)
+        if pick is not None and self.batch >= 2:
+            def get_next_disagg_prefill_batch_to_run(scheduler, *args, **kwargs):
+                encoder.run_waiting(scheduler)
+                return pick(scheduler, *args, **kwargs)
+
+            Scheduler.get_next_disagg_prefill_batch_to_run = get_next_disagg_prefill_batch_to_run
         logger.info("Qwen3-VL vision tower: new images run at request intake (%s=1)", EARLY_ENV)
 
     def zeros(self) -> torch.Tensor:
