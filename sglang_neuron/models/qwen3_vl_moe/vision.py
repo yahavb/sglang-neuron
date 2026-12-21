@@ -301,8 +301,20 @@ class VisionEncoder:
             diff = max(float((a.float() - b.float()).abs().max()) for a, b in zip(batched, single))
             logger.info("Qwen3-VL vision tower, %d images a call: compiled and checked in %.1fs; rows identical to "
                         "the one-image graph: %s (max abs diff %.3g)", n, time.time() - t0, same, diff)
+            if not same:
+                w = self.vision_config.out_hidden_size
+                for i, (a, b) in enumerate(list(zip(batched, single)) + [(part[0], single[0])]):
+                    d = (a.float() - b.float()).abs()
+                    logger.info("Qwen3-VL vision tower, %d-image call slot %s: %d of %d values differ, max |diff| %.3g,"
+                                " max |value| %.3g, per feature block max |diff| %s", n,
+                                i if i < len(batched) else "part", int((d > 0).sum()), d.numel(), float(d.max()),
+                                float(b.float().abs().max()),
+                                [round(float(d[:, j * w:(j + 1) * w].max()), 4) for j in range(d.shape[1] // w)])
             ok = ok and same
-        if not ok:
+        if not ok and os.environ.get(BATCH_ENV + "_ALLOW_DIFF", "0") == "1":
+            logger.warning("%s_ALLOW_DIFF=1: the batched tower stays on with rows that differ (measurement only)",
+                           BATCH_ENV)
+        elif not ok:
             logger.error("%s: a batched tower's rows differ from the one-image graph's; batching off", BATCH_ENV)
             self.compiled_batch = None
             self.batch_sizes, self.batch = [], 0
