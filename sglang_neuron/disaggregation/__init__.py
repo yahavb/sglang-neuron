@@ -127,6 +127,11 @@ def register_hooks(registry, hook_type) -> None:
         if pd_prefill_local.enabled():
             # the balancer's short requests (--local-max-tokens) run whole on the prefill, with no KV hand-off
             pd_prefill_local.register(registry, around)
+        from sglang_neuron.sglang_patches import pd_kv_once_probe
+
+        if pd_kv_once_probe.enabled():
+            # measurement only: each KV head crosses the wire once, the decode's answers are wrong
+            pd_kv_once_probe.register(registry, around)
     nixl_decode_listener.register(registry, replace)
     pd_decode_kv_quarantine.register(registry, replace)
     if policy.role == "decode":

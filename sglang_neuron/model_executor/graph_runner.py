@@ -1252,7 +1252,14 @@ class NeuronModelRuntime:
         if temperatures is None or n <= 0:
             return False
         tt = temperatures.to("cpu", torch.float32).reshape(-1)[:n]
-        return tt.numel() == n and not bool((tt > 0).any())
+        tail = tt.numel() == n and not bool((tt > 0).any())
+        if self.model_tp_rank == 0:
+            seen = self.__dict__.setdefault("_greedy_tail_seen", [0, 0])
+            seen[tail] += 1
+            if sum(seen) <= 8 or sum(seen) % 2000 == 0:
+                logger.info("[neuron] greedy tail (%s graphs): step rows %d temperatures %s -> %s (steps tail %d, "
+                            "drawing %d)", self.graphs, n, tt.tolist()[:4], tail, seen[1], seen[0])
+        return tail
 
     def _sampling_inputs(self, md, n: int, rows: int, temperatures, seeds, dev, filters=None) -> dict:
         """Per-row inputs of the sampled device modes, padded to the graph's rows.
