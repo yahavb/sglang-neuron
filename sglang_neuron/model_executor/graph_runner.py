@@ -1216,8 +1216,14 @@ class NeuronModelRuntime:
             out["token_control"] = token_control
         from sglang_neuron.sampling import DRAWING_MODES
 
-        if self.sampler_mode in DRAWING_MODES and not self._greedy_tail_step(md, n, temperatures, padded_reqs):
+        if self.sampler_mode in DRAWING_MODES:
             out.update(self._sampling_inputs(md, n, padded_reqs, temperatures, seeds, dev, filters))
+            if self._greedy_tail_step(md, n, temperatures, padded_reqs):
+                # the greedy-tail program's marker is the temperatures' shape, [rows, 1] (models/host.py): the
+                # compiled graph's guards are tensor guards, so the two programs differ in an input's shape, not in
+                # which inputs a step passes
+                out["sampling_temperatures"] = self._staged("sampling_temperatures_greedy_tail",
+                                                            torch.zeros(padded_reqs, 1, dtype=torch.float32), dev)
         if self._device_grammar:
             out["sampling_vocab_mask"] = self._grammar_input(md, padded_reqs, dev)
         if extra_d:  # last, where a subclass adding its own upload puts them: the same argument order
@@ -1231,9 +1237,9 @@ class NeuronModelRuntime:
 
     def _greedy_tail_step(self, md, n: int, temperatures, rows: int) -> bool:
         """SGLANG_NEURON_SAMPLER_GREEDY_TAIL (sampling.greedy_tail): a topk_topp decode step whose real rows are all
-        greedy (temperature 0 after _effective_temperatures) carries no sampling inputs, so it runs the decode program
-        whose tail is the greedy sampler. The warm-up warms that program beside the drawing one (_warm_shapes); dummy
-        and idle steps (no temperatures) keep the drawing program."""
+        greedy (temperature 0 after _effective_temperatures) passes its temperatures as [rows, 1], so it runs the decode
+        program whose tail is the greedy sampler. The warm-up warms that program beside the drawing one (_warm_shapes);
+        dummy and idle steps (no temperatures) keep the drawing program."""
         from sglang_neuron import sampling
 
         if (md.is_prefill or self.sampler_mode != "topk_topp" or not sampling.greedy_tail()
