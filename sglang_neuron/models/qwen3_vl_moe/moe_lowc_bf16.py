@@ -105,6 +105,11 @@ FP8_MAX = 448.0
 # same loaded weights) and builds the down stationary as two blocks, [h; 0] and [0; h], one matmul a down half: the
 # gate/up matmuls and the weight stream stay as at T <= 16 (per chunk), the down matmuls double. T <= 16 is unchanged.
 WIDE = os.environ.get("QWEN3_VL_LOWC_WIDE", "0") == "1"
+# QWEN3_VL_LOWC_X16=1 (read at trace time; default off): at T <= 8 the kernel also loads x as [T * 16, 128] rows (row
+# t * 16 + h1 = x[t, h1 * 128 : (h1 + 1) * 128]) and makes the feature-major x^T with ONE PE transpose instead of 16
+# (the [T, 128] column blocks one by one), read through a strided view; the router starts ~1 us sooner. Exact (the
+# transposes move bf16 values unchanged); the norm still reads the [T, H] copy.
+X16 = os.environ.get("QWEN3_VL_LOWC_X16", "0") == "1"
 WIDE_MAX = 2 * CW
 
 
@@ -512,6 +517,17 @@ def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6, fp8_gu_scale=None, fp8_dn
     # norm, feature-major x^T [128, H1, T] (h = h1 * 128 + p, the weights' row order), router logits
     x_sb = nl.ndarray((T, H), dtype=x.dtype, buffer=nl.sbuf)
     xo = None
+    if X16 and T * H1 <= P and not WD:
+        # the [T * 16, 128] copy for the single transpose (QWEN3_VL_LOWC_X16), on the other hardware queue
+        x16 = nl.ndarray((T * H1, P), dtype=x.dtype, buffer=nl.sbuf)
+        if h is None:
+            nisa.dma_copy(dst=x16, src=x.reshape((T * H1, P)), dge_mode=nisa.dge_mode.hwdge, engine=nisa.engine.scalar)
+        else:
+            xr16 = nl.ndarray((T * H1, P), dtype=x.dtype, buffer=nl.sbuf)
+            h16 = nl.ndarray((T * H1, P), dtype=h.dtype, buffer=nl.sbuf)
+            nisa.dma_copy(dst=xr16, src=x.reshape((T * H1, P)), dge_mode=nisa.dge_mode.hwdge, engine=nisa.engine.scalar)
+            nisa.dma_copy(dst=h16, src=h.reshape((T * H1, P)), dge_mode=nisa.dge_mode.hwdge, engine=nisa.engine.sync)
+            nisa.tensor_tensor(dst=x16, data1=xr16, data2=h16, op=nl.add)
     if h is None:
         nisa.dma_copy(dst=x_sb, src=x, dge_mode=nisa.dge_mode.hwdge, engine=nisa.engine.sync)
     else:
@@ -538,15 +554,22 @@ def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6, fp8_gu_scale=None, fp8_dn
     # x^T first (exact bf16 transposes, not waiting for the norm), then bf16((x * rstd) * gamma) in that layout, the
     # tokens twice: [128, H1, 2T]. Router and experts both read bf16(normed x), as the HF model does. (Routing from
     # bf16(x * gamma) with the norm scale applied inside the softmax moved the affinities by ~4e-3 rel-RMS.)
-    tpx = nl.ndarray((P, H1, TPAD), dtype=nl.bfloat16, buffer=nl.psum)
-    for h1 in range(H1):
-        nisa.nc_transpose(dst=tpx[:, h1, 0:T], data=x_sb[:, h1 * P : (h1 + 1) * P])
+    if X16 and T * H1 <= P and not WD:
+        # one transpose of the [T * 16, 128] rows: tp1[p, t * 16 + h1] = x[t, h1 * 128 + p]; tpx is its [P, H1, T] view
+        tp1 = nl.ndarray((P, T * H1), dtype=nl.bfloat16, buffer=nl.psum)
+        nisa.nc_transpose(dst=tp1, data=x16)
+        tpxv = tp1.ap(pattern=[[T * H1, P], [1, H1], [H1, T]], offset=0)
+    else:
+        tpx = nl.ndarray((P, H1, TPAD), dtype=nl.bfloat16, buffer=nl.psum)
+        for h1 in range(H1):
+            nisa.nc_transpose(dst=tpx[:, h1, 0:T], data=x_sb[:, h1 * P : (h1 + 1) * P])
+        tpxv = tpx[:, :, 0:T]
     ps_lg = nl.ndarray((T, E), dtype=nl.float32, buffer=nl.psum)
     rcol = None
     if ROUTE_EARLY:
         # the router on bf16(x * gamma) first, off the norm's path (the ids do not need rstd)
         xg = nl.ndarray((P, H1, T), dtype=nl.bfloat16, buffer=nl.sbuf)
-        nisa.tensor_tensor(dst=xg, data1=tpx[:, :, 0:T], data2=gT.ap(pattern=[[H1, P], [1, H1], [0, T]], offset=0),
+        nisa.tensor_tensor(dst=xg, data1=tpxv, data2=gT.ap(pattern=[[H1, P], [1, H1], [0, T]], offset=0),
                            op=nl.multiply)
         nisa.nc_matmul(ps_lg, cs["ones1"], cs["nud"], accumulate=False)
         for h1 in range(H1):
@@ -555,7 +578,7 @@ def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6, fp8_gu_scale=None, fp8_dn
     else:
         rT = rstd_rows(x_sb, T, H, eps)
     xr = nl.ndarray((P, H1, T), dtype=nl.float32, buffer=nl.sbuf)
-    nisa.tensor_tensor(dst=xr, data1=tpx[:, :, 0:T], data2=rT.ap(pattern=[[T, P], [0, H1], [1, T]], offset=0),
+    nisa.tensor_tensor(dst=xr, data1=tpxv, data2=rT.ap(pattern=[[T, P], [0, H1], [1, T]], offset=0),
                        op=nl.multiply)
     if WD:  # the tokens once: [128, H1, T]
         xT = nl.ndarray((P, H1, T), dtype=nl.bfloat16, buffer=nl.sbuf)
