@@ -392,7 +392,14 @@ def sampler_tiled() -> bool:
     return os.environ.get("SGLANG_NEURON_SAMPLER_TILED", "0") == "1"
 
 
-def _tiled_shard_stage(logits, rank, vocabulary_size, temperatures, row_keys, original):
+def sampler_static_pad() -> bool:
+    """SGLANG_NEURON_SAMPLER_STATIC_PAD=1 (default off; with SGLANG_NEURON_SAMPLER_TILED=1): when the shards cover the
+    vocabulary exactly (shard width x shards <= vocabulary, 151936 = 16 x 9496 for Qwen3-VL), no rank holds a padded
+    token id, so the folded stage drops the padded-vocabulary mask; its fold padding is -inf from the pad itself."""
+    return os.environ.get("SGLANG_NEURON_SAMPLER_STATIC_PAD", "0") == "1"
+
+
+def _tiled_shard_stage(logits, rank, vocabulary_size, temperatures, row_keys, original, world_size=None):
     """``_tempered_scores``, ``_first_max``, the raw logit and the log-normalizers of sample_filtered_sharded_logits,
     on the folded shard. Returns the masked fp32 logits [R, W] and, each [R, 1]: sampled, inverse, the best score, its
     global token id (int64), its raw logit, lse and tempered_lse."""
@@ -405,7 +412,8 @@ def _tiled_shard_stage(logits, rank, vocabulary_size, temperatures, row_keys, or
     x = x.reshape(rows, _TILE_P, cols)
     local = torch.arange(padded, dtype=torch.int64, device=logits.device).reshape(1, _TILE_P, cols)
     ids = local + rank.to(torch.int64) * width
-    x = x.masked_fill((local >= width) | (ids >= vocabulary_size), float("-inf"))
+    if not (sampler_static_pad() and world_size is not None and width * world_size <= vocabulary_size):
+        x = x.masked_fill((local >= width) | (ids >= vocabulary_size), float("-inf"))
     temperature = temperatures.reshape(rows, 1, 1).to(torch.float32)
     sampled = temperature > 0
     inverse = torch.where(sampled, 1.0 / torch.where(sampled, temperature, torch.ones_like(temperature)),
@@ -470,7 +478,7 @@ def sample_filtered_sharded_logits(logits, group, rank, vocabulary_size, tempera
     original = return_original_logprob()
     if sampler_tiled():
         logits, sampled, inverse, value, token, raw, lse, tempered_lse = _tiled_shard_stage(
-            logits, rank, vocabulary_size, temperatures, row_keys, original)
+            logits, rank, vocabulary_size, temperatures, row_keys, original, group.world_size)
         scale = torch.ones_like(inverse) if original else inverse
     else:
         logits, sampled, inverse, score = _tempered_scores(logits, rank, vocabulary_size, temperatures, row_keys)
