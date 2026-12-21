@@ -402,7 +402,7 @@ def _fused_pool(vals) -> bool:
             and sampling_fused.pool_supports(rows, k, sampling_fused.cores()))
 
 
-def _fused_tempered_first_max(logits, rank, vocabulary_size, temperatures, row_keys):
+def _fused_tempered_first_max(logits, rank, vocabulary_size, temperatures, row_keys, filters=None):
     """_tempered_scores and _first_max of its score with the score and its maximum from sampling_fused (the same values
     and indices): (masked fp32 logits, sampled, inverse, best score [R, 1], its first shard index [R, 1] int64)."""
     from sglang_neuron import sampling_fused
@@ -414,7 +414,14 @@ def _fused_tempered_first_max(logits, rank, vocabulary_size, temperatures, row_k
     sampled = temperature > 0
     inverse = torch.where(sampled, 1.0 / torch.where(sampled, temperature, torch.ones_like(temperature)),
                           torch.ones_like(temperature))
-    value, local_id = sampling_fused.fused_first_max(logits, rank, row_keys, inverse, sampled)
+    need = None
+    if filters is not None and sampling_fused.skip_noise():
+        # topk_topp: a filtered row takes its token from the pool, so its unfiltered maximum is never read; the noise
+        # over the whole shard is only needed while some sampled row is unfiltered
+        top_k, top_p, min_p = filters[:, 0:1], filters[:, 1:2], filters[:, 2:3]
+        unfiltered = sampled & ~((top_k < TOP_K_ALL) | (top_p < 1) | (min_p > 0))
+        need = unfiltered.any().to(torch.int32).reshape(1, 1)
+    value, local_id = sampling_fused.fused_first_max(logits, rank, row_keys, inverse, sampled, need)
     return logits, sampled, inverse, value, local_id
 
 
@@ -473,20 +480,20 @@ def sample_filtered_sharded_logits(logits, group, rank, vocabulary_size, tempera
     if not 0 <= top_logprobs <= candidates <= width:
         raise ValueError(f"need top_logprobs ({top_logprobs}) <= candidates ({candidates}) <= shard width ({width})")
     payload, sampled, inverse, scale = _filtered_shard_payload(logits, rank, vocabulary_size, temperatures, row_keys,
-                                                               candidates)
+                                                               candidates, filters)
     gathered = neuron_collectives.all_gather(group, payload, dim=-1)
     per_rank = gathered.reshape(rows, group.world_size, 5 + 2 * candidates)
     return _filtered_pick(per_rank, vocabulary_size, sampled, inverse, scale, row_keys, filters, top_logprobs)
 
 
-def _filtered_shard_payload(logits, rank, vocabulary_size, temperatures, row_keys, candidates):
+def _filtered_shard_payload(logits, rank, vocabulary_size, temperatures, row_keys, candidates, filters=None):
     """sample_filtered_sharded_logits' shard stage: (this rank's gather payload [R, 5 + 2 * candidates], sampled,
     inverse, scale)."""
     rows, width = logits.shape
     fused = _fused_shard(logits)
     if fused:
         logits, sampled, inverse, value, local_id = _fused_tempered_first_max(logits, rank, vocabulary_size,
-                                                                          temperatures, row_keys)
+                                                                          temperatures, row_keys, filters)
     else:
         logits, sampled, inverse, score = _tempered_scores(logits, rank, vocabulary_size, temperatures, row_keys)
     # Shard candidates via the NKI rotational top-k, on the fp32 masked logits (the values the merge

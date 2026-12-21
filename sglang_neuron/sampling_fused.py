@@ -49,6 +49,12 @@ def enabled() -> frozenset:
     return parts
 
 
+def skip_noise() -> bool:
+    """SGLANG_NEURON_SAMPLER_FUSED_SKIP (default 1): under topk_topp the kernel skips the shard's noise on device
+    while every sampled row is filtered (top_k, top_p or min_p set), the rows whose unfiltered draw is never read."""
+    return os.environ.get("SGLANG_NEURON_SAMPLER_FUSED_SKIP", "1") == "1"
+
+
 def pool_supports(rows: int, k: int, cores: int) -> bool:
     return cores >= 1 and rows <= P and k % P == 0 and k <= 512
 
@@ -92,8 +98,28 @@ def _mix31(x, t):
     nisa.tensor_tensor(dst=x, data1=x, data2=t, op=nl.bitwise_xor)
 
 
+def _add_noise(sc, kr, fr, orr, NP, C, st):
+    """sc [NP, C] (logit * inverse) += Gumbel noise of each element's global token id under its row's key, scaled by
+    the row's sampled flag (fr[:, 1] is -1 for sampled rows, else 0)."""
+    # global token ids: st + c + rank * W + j * C (int32 arithmetic in fp32: exact below 2**24)
+    x = nl.ndarray((NP, C), dtype=nl.int32, buffer=nl.sbuf)
+    nisa.iota(dst=x, pattern=[[1, C]], offset=st)
+    nisa.tensor_scalar(dst=x, data=x, op0=nl.add, operand0=orr[0:NP, 0:1])
+    t = nl.ndarray((NP, C), dtype=nl.int32, buffer=nl.sbuf)
+    nisa.tensor_scalar(dst=x, data=x, op0=nl.bitwise_xor, operand0=COLUMN_SALT)
+    _mix31(x, t)
+    nisa.tensor_scalar(dst=x, data=x, op0=nl.bitwise_xor, operand0=kr[0:NP, 0:1])
+    _mix31(x, t)
+    nisa.tensor_scalar(dst=x, data=x, op0=nl.bitwise_and, operand0=0x7FFFFF)
+    u = nl.ndarray((NP, C), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.tensor_scalar(dst=u, data=x, op0=nl.add, operand0=0.5, op1=nl.multiply, operand1=1.0 / 8388608.0)
+    nisa.activation(dst=u, op=nl.log, data=u)
+    nisa.activation(dst=u, op=nl.log, data=u, scale=-1.0)  # log(-log(u)) = -noise
+    nisa.scalar_tensor_tensor(dst=sc, data=u, op0=nl.multiply, operand0=fr[0:NP, 1:2], op1=nl.add, operand1=sc)
+
+
 @nki.jit
-def shard_score_max(logits, keys_rep, fp_rep, offs_rep):
+def shard_score_max(logits, keys_rep, fp_rep, offs_rep, need=None):
     """logits [R, W] fp32 (this rank's masked shard), per-partition row inputs for the layout's R * pr partitions
     (partition r * pr + j: row r, window chunk j): keys_rep [R * pr, 1] int32 (the row's noise key), fp_rep
     [R * pr, 2] fp32 (inverse temperature, -1 for sampled rows else 0), offs_rep [R * pr, 2] fp32 (rank * W + j * C,
@@ -117,23 +143,18 @@ def shard_score_max(logits, keys_rep, fp_rep, offs_rep):
     orr = nl.ndarray((NP, 2), dtype=nl.float32, buffer=nl.sbuf)
     nisa.dma_copy(dst=orr, src=offs_rep, dge_mode=nisa.dge_mode.hwdge, engine=nisa.engine.sync)
 
-    # global token ids: st + c + rank * W + j * C (int32 arithmetic in fp32: exact below 2**24)
-    x = nl.ndarray((NP, C), dtype=nl.int32, buffer=nl.sbuf)
-    nisa.iota(dst=x, pattern=[[1, C]], offset=st)
-    nisa.tensor_scalar(dst=x, data=x, op0=nl.add, operand0=orr[0:NP, 0:1])
-    t = nl.ndarray((NP, C), dtype=nl.int32, buffer=nl.sbuf)
-    nisa.tensor_scalar(dst=x, data=x, op0=nl.bitwise_xor, operand0=COLUMN_SALT)
-    _mix31(x, t)
-    nisa.tensor_scalar(dst=x, data=x, op0=nl.bitwise_xor, operand0=kr[0:NP, 0:1])
-    _mix31(x, t)
-    nisa.tensor_scalar(dst=x, data=x, op0=nl.bitwise_and, operand0=0x7FFFFF)
-    u = nl.ndarray((NP, C), dtype=nl.float32, buffer=nl.sbuf)
-    nisa.tensor_scalar(dst=u, data=x, op0=nl.add, operand0=0.5, op1=nl.multiply, operand1=1.0 / 8388608.0)
-    nisa.activation(dst=u, op=nl.log, data=u)
-    nisa.activation(dst=u, op=nl.log, data=u, scale=-1.0)  # log(-log(u)) = -noise
     sc = nl.ndarray((NP, C), dtype=nl.float32, buffer=nl.sbuf)
     nisa.tensor_scalar(dst=sc, data=lg, op0=nl.multiply, operand0=fr[0:NP, 0:1])
-    nisa.scalar_tensor_tensor(dst=sc, data=u, op0=nl.multiply, operand0=fr[0:NP, 1:2], op1=nl.add, operand1=sc)
+    if need is None:
+        _add_noise(sc, kr, fr, orr, NP, C, st)
+    else:
+        # need [1, 1] int32: 0 when no row draws over the whole vocabulary (every sampled row filtered), so the
+        # rows' maxima are only read for greedy rows, whose score is the logit: the noise is skipped on device
+        nd = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
+        nisa.dma_copy(dst=nd, src=need, dge_mode=nisa.dge_mode.hwdge, engine=nisa.engine.sync)
+        count = nisa.register_alloc(nd)
+        for _ in nl.dynamic_range(count):
+            _add_noise(sc, kr, fr, orr, NP, C, st)
 
     # each partition's maximum and the first index holding it, as the shard index st + j * C + idx
     top8 = nl.ndarray((NP, 8), dtype=nl.float32, buffer=nl.sbuf)
@@ -209,8 +230,9 @@ def row_inputs(rows: int, width: int, cores: int, rank, keys, inverse, sampled):
     return keys_rep.contiguous(), fp_rep.contiguous(), offs_rep.contiguous()
 
 
-def fused_first_max(logits, rank, keys, inverse, sampled):
-    """(value [R, 1] fp32, local index [R, 1] int64) of _first_max(_tempered_scores(...)[3]) by the kernel."""
+def fused_first_max(logits, rank, keys, inverse, sampled, need=None):
+    """(value [R, 1] fp32, local index [R, 1] int64) of _first_max(_tempered_scores(...)[3]) by the kernel. ``need``
+    [1, 1] int32 (optional): 0 skips the noise (no row's unfiltered draw is read)."""
     import torch
 
     from sglang_neuron.backend.stack import wrap_nki
@@ -218,7 +240,8 @@ def fused_first_max(logits, rank, keys, inverse, sampled):
     rows, width = logits.shape
     nc = cores()
     keys_rep, fp_rep, offs_rep = row_inputs(rows, width, nc, rank, keys, inverse, sampled)
-    out = wrap_nki(shard_score_max)[nc](logits.contiguous(), keys_rep, fp_rep, offs_rep)
+    args = (logits.contiguous(), keys_rep, fp_rep, offs_rep) + (() if need is None else (need,))
+    out = wrap_nki(shard_score_max)[nc](*args)
     return out[:, 0:1], out[:, 1:2].to(torch.int64)
 
 
