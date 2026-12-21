@@ -387,7 +387,7 @@ def moe_lowc_t1(x, gamma, router_w, w_all, eps=1e-6, h=None, ar_mesh=None, fp8_g
         aff_bcast()
 
     # gate/up: slot k in column tile k % 4, columns (k // 4) * W; each slot's 16 matmuls together (it lands whole)
-    ps_g = nl.ndarray((P, NJ * W), dtype=nl.float32, buffer=nl.psum)
+    ps_g = nl.ndarray((P, OCH if os.environ.get("E1_HACK") == "n512" else NJ * W), dtype=nl.float32, buffer=nl.psum)
     if DR:
         # fp8 double-row: H tiles 2i, 2i + 1 a matmul, no column tiling (moe_lowc_bf16's zero-padded stationaries:
         # slot k lands on partitions 32c, 32c + 1 and adds zeros to the other slots' rows)
@@ -409,6 +409,18 @@ def moe_lowc_t1(x, gamma, router_w, w_all, eps=1e-6, h=None, ar_mesh=None, fp8_g
     for k in range(0 if (DR or GT) else NSL):
         c, j = k % 4, k // 4
         for h1 in range(H1):
+            hk = os.environ.get("E1_HACK", "")
+            if hk == "k96":  # timing probe only (wrong output): 96 contraction rows
+                nisa.nc_matmul(ps_g[CW * c : CW * c + 2, j * W : (j + 1) * W], xn[0:W, h1, :],
+                               wgu[0:W, k, h1 * W : (h1 + 1) * W], tile_position=(0, CW * c), tile_size=(P, CW),
+                               accumulate=(h1 > 0))
+                continue
+            if hk == "n512":  # timing probe only (wrong output): 3 matmuls of 512 contiguous columns a slot
+                if h1 < 3:
+                    nisa.nc_matmul(ps_g[CW * c : CW * c + 2, 0:OCH], xn[:, h1, :],
+                                   wgu[:, k, h1 * OCH : (h1 + 1) * OCH], tile_position=(0, CW * c), tile_size=(P, CW),
+                                   accumulate=(h1 > 0))
+                continue
             if os.environ.get("E1_HACK1COL") == "1":  # timing probe only (wrong output)
                 nisa.nc_matmul(ps_g[CW * c : CW * c + 1, j * W : (j + 1) * W], xn[:, h1, 0:1],
                                wgu[:, k, h1 * W : (h1 + 1) * W], tile_position=(0, CW * c), tile_size=(P, CW),
