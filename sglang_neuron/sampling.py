@@ -378,6 +378,56 @@ def _tempered_scores(logits, rank, vocabulary_size, temperatures, row_keys):
     return logits, sampled, inverse, score
 
 
+# SGLANG_NEURON_SAMPLER_TILED: the shard stage's per-token work runs on [rows, _TILE_P, width / _TILE_P]
+_TILE_P = 128
+
+
+def sampler_tiled() -> bool:
+    """SGLANG_NEURON_SAMPLER_TILED=1 (default off): topk_topp's shard-local stage (padded-vocabulary mask, Gumbel
+    noise, tempered scores, the shard's best score, its token and raw logit, the log-normalizers) runs on the shard
+    folded to [rows, 128, width / 128] instead of [rows, width]. The same values per token id, so the same draws: the
+    maxima and the smallest-id tie rule are exact in any order, and only the log-normalizers' fp32 summation order
+    can change. In the 1-row decode profile the [rows, width] form costs ~0.14 ms of wall time (the noise hash along
+    one partition row); folded it spreads over the partitions."""
+    return os.environ.get("SGLANG_NEURON_SAMPLER_TILED", "0") == "1"
+
+
+def _tiled_shard_stage(logits, rank, vocabulary_size, temperatures, row_keys, original):
+    """``_tempered_scores``, ``_first_max``, the raw logit and the log-normalizers of sample_filtered_sharded_logits,
+    on the folded shard. Returns the masked fp32 logits [R, W] and, each [R, 1]: sampled, inverse, the best score, its
+    global token id (int64), its raw logit, lse and tempered_lse."""
+    rows, width = logits.shape
+    cols = -(-width // _TILE_P)
+    padded = cols * _TILE_P
+    x = logits.float()
+    if padded != width:
+        x = torch.nn.functional.pad(x, (0, padded - width), value=float("-inf"))
+    x = x.reshape(rows, _TILE_P, cols)
+    local = torch.arange(padded, dtype=torch.int64, device=logits.device).reshape(1, _TILE_P, cols)
+    ids = local + rank.to(torch.int64) * width
+    x = x.masked_fill((local >= width) | (ids >= vocabulary_size), float("-inf"))
+    temperature = temperatures.reshape(rows, 1, 1).to(torch.float32)
+    sampled = temperature > 0
+    inverse = torch.where(sampled, 1.0 / torch.where(sampled, temperature, torch.ones_like(temperature)),
+                          torch.ones_like(temperature))
+    # gumbel_noise, element for element, on the folded ids
+    h = _mix31(row_keys.to(torch.int32).reshape(rows, 1, 1) ^ _mix31(ids.to(torch.int32) ^ _COLUMN_SALT))
+    u = ((h & 0x7FFFFF).to(torch.float32) + 0.5) * (1.0 / 8388608.0)
+    score = torch.where(sampled, x * inverse + -torch.log(-torch.log(u)), x)
+    # _first_max: the maximum, then the smallest column holding it (width - 1 for a row with no maximum)
+    value = score.amax(dim=-1, keepdim=True).amax(dim=-2, keepdim=True)
+    column = local.to(torch.float32).expand_as(score)
+    local_id = column.masked_fill(score != value, float(width - 1)).amin(dim=-1, keepdim=True).amin(
+        dim=-2, keepdim=True)
+    raw = x.masked_fill(column != local_id, float("-inf")).amax(dim=-1, keepdim=True).amax(dim=-2, keepdim=True)
+    scale = torch.ones_like(inverse) if original else inverse
+    lse = torch.logsumexp(x * scale, dim=(1, 2), keepdim=True)
+    tempered_lse = torch.logsumexp(x * inverse, dim=(1, 2), keepdim=True) if original else lse
+    token = local_id.to(torch.int64) + rank.to(torch.int64) * width
+    flat = [t.reshape(rows, 1) for t in (sampled, inverse, value, token, raw, lse, tempered_lse)]
+    return (x.reshape(rows, padded)[:, :width].contiguous(), *flat)
+
+
 def _pool_topk(values, k):
     """Sorted top-k of the filter pool on device: the NKI kernel where one fits the shape, else
     the reduction-based _exact_topk. Never torch.topk on a device tensor: it lowers to the
@@ -417,7 +467,13 @@ def sample_filtered_sharded_logits(logits, group, rank, vocabulary_size, tempera
     candidates = TOP_K_MAX if candidates is None else candidates
     if not 0 <= top_logprobs <= candidates <= width:
         raise ValueError(f"need top_logprobs ({top_logprobs}) <= candidates ({candidates}) <= shard width ({width})")
-    logits, sampled, inverse, score = _tempered_scores(logits, rank, vocabulary_size, temperatures, row_keys)
+    original = return_original_logprob()
+    if sampler_tiled():
+        logits, sampled, inverse, value, token, raw, lse, tempered_lse = _tiled_shard_stage(
+            logits, rank, vocabulary_size, temperatures, row_keys, original)
+        scale = torch.ones_like(inverse) if original else inverse
+    else:
+        logits, sampled, inverse, score = _tempered_scores(logits, rank, vocabulary_size, temperatures, row_keys)
     # Shard candidates via the NKI rotational top-k, on the fp32 masked logits (the values the merge
     # uses). fp32 selects the rotational kernel deliberately: the GpSIMD nisa.topk kernel deadlocks
     # when co-resident with this op's vector work in one NEFF (hangs the GPSIMD engine mid-NEFF,
@@ -425,13 +481,13 @@ def sample_filtered_sharded_logits(logits, group, rank, vocabulary_size, tempera
     # torch.topk values.
     pool_vals, pool_ids = _pool_topk(logits, candidates)
     pool_ids = pool_ids.to(torch.int64)
-    value, local_id = _first_max(score)
-    token = local_id + rank.to(torch.int64) * width
-    raw = logits.gather(1, local_id)
-    original = return_original_logprob()
-    scale = torch.ones_like(inverse) if original else inverse
-    lse = torch.logsumexp(logits * scale, dim=-1, keepdim=True)
-    tempered_lse = torch.logsumexp(logits * inverse, dim=-1, keepdim=True) if original else lse
+    if not sampler_tiled():
+        value, local_id = _first_max(score)
+        token = local_id + rank.to(torch.int64) * width
+        raw = logits.gather(1, local_id)
+        scale = torch.ones_like(inverse) if original else inverse
+        lse = torch.logsumexp(logits * scale, dim=-1, keepdim=True)
+        tempered_lse = torch.logsumexp(logits * inverse, dim=-1, keepdim=True) if original else lse
     payload = [value, token.float(), raw, lse, tempered_lse, pool_vals,
                (pool_ids + rank.to(torch.int64) * width).float()]
     gathered = neuron_collectives.all_gather(group, torch.cat(payload, dim=-1), dim=-1)
