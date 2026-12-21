@@ -409,6 +409,11 @@ def moe_lowc_t1(x, gamma, router_w, w_all, eps=1e-6, h=None, ar_mesh=None, fp8_g
     for k in range(0 if (DR or GT) else NSL):
         c, j = k % 4, k // 4
         for h1 in range(H1):
+            if os.environ.get("E1_HACK1COL") == "1":  # timing probe only (wrong output)
+                nisa.nc_matmul(ps_g[CW * c : CW * c + 1, j * W : (j + 1) * W], xn[:, h1, 0:1],
+                               wgu[:, k, h1 * W : (h1 + 1) * W], tile_position=(0, CW * c), tile_size=(P, CW),
+                               accumulate=(h1 > 0))
+                continue
             nisa.nc_matmul(ps_g[CW * c : CW * c + 2, j * W : (j + 1) * W], xn[:, h1, :], wgu[:, k, h1 * W : (h1 + 1) * W],
                            tile_position=(0, CW * c), tile_size=(P, CW), accumulate=(h1 > 0))
     if AFFLATE:
