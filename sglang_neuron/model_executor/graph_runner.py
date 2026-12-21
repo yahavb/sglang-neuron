@@ -740,8 +740,18 @@ class NeuronModelRuntime:
                 # SGLANG_NEURON_SAMPLER_GREEDY_TAIL: each decode shape's program for all-greedy steps
                 # (batch buckets up to SGLANG_NEURON_SAMPLER_GREEDY_TAIL_MAX_ROWS: a 13-row one next to the rest
                 # failed its warm-up with NRT 1004, as other extra programs beside the 13-row graph do)
-                shapes += [(GREEDY_TAIL_KIND, bs, c) for bs in self.buckets.num_seqs_buckets
-                           if bs <= sampling.greedy_tail_max_rows() for c in self.buckets.decode_contexts]
+                tail = [(GREEDY_TAIL_KIND, bs, c) for bs in self.buckets.num_seqs_buckets
+                        for c in self.buckets.decode_contexts if sampling.greedy_tail_shape(bs, c)]
+                order = os.environ.get("SGLANG_NEURON_SAMPLER_GREEDY_TAIL_WARM_ORDER", "after")
+                if order == "twin":  # each greedy-tail program right after its drawing twin
+                    shapes = [s for d in shapes for s in [d] + [t for t in tail if t[1:] == d[1:]]]
+                elif order == "first":  # the greedy-tail programs before the drawing ones
+                    shapes = tail + shapes
+                elif order == "desc":  # largest batch bucket first, each greedy-tail program after its twin
+                    shapes = [s for d in sorted(shapes, key=lambda x: (-x[1], x[2]))
+                              for s in [d] + [t for t in tail if t[1:] == d[1:]]]
+                else:
+                    shapes += tail
         return shapes
 
     def warmup_all(self):
@@ -1249,6 +1259,11 @@ class NeuronModelRuntime:
             return True
         if temperatures is None or n <= 0:
             return False
+        if sampling.greedy_tail_contexts() is not None:
+            context = (self.buckets.decode_context(int(md.seq_lens[:n].max()))
+                       if len(self.buckets.decode_contexts) > 1 else self.buckets.decode_contexts[-1])
+            if not sampling.greedy_tail_shape(rows, context):
+                return False
         tt = temperatures.to("cpu", torch.float32).reshape(-1)[:n]
         return tt.numel() == n and not bool((tt > 0).any())
 

@@ -393,6 +393,19 @@ def greedy_tail_max_rows() -> int:
     return int(os.environ.get("SGLANG_NEURON_SAMPLER_GREEDY_TAIL_MAX_ROWS", "7"))
 
 
+def greedy_tail_contexts():
+    """SGLANG_NEURON_SAMPLER_GREEDY_TAIL_CONTEXTS (default unset: every decode context): the decode contexts whose
+    batch buckets above 7 rows get a greedy-tail program, comma separated."""
+    v = os.environ.get("SGLANG_NEURON_SAMPLER_GREEDY_TAIL_CONTEXTS", "")
+    return frozenset(int(x) for x in v.split(",") if x.strip()) if v.strip() else None
+
+
+def greedy_tail_shape(rows: int, context: int) -> bool:
+    """Whether the decode shape of ``rows`` batch rows over ``context`` has a greedy-tail program."""
+    ctxs = greedy_tail_contexts()
+    return rows <= greedy_tail_max_rows() and (rows <= 7 or ctxs is None or context in ctxs)
+
+
 def _pool_topk(values, k):
     """Sorted top-k of the filter pool on device: the NKI kernel where one fits the shape, else
     the reduction-based _exact_topk. Never torch.topk on a device tensor: it lowers to the
