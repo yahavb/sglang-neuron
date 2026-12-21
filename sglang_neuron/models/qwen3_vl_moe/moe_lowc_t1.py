@@ -86,6 +86,15 @@ TAIL = os.environ.get("QWEN3_VL_MOE_T1_TAIL", "")
 # whole [1, H] as row s of a [2, H] output, and the graph's all-reduce (8 KB instead of 4, latency-bound) sums the
 # 32 partials, the two rows added after it (the sendrecv is ~2.7 us of latency a layer)
 NOX = os.environ.get("QWEN3_VL_MOE_T1_NOX", "0") == "1"
+# QWEN3_VL_LOWC_T1_GUT=n (n in 1, 2; default 4 = one slot a PE column tile): the gate/up matmuls of this core's slots
+# in n column tiles, NSL / n slots side by side in one matmul's moving operand (n = 2 at LNC2: 2 slots, 192 columns), so
+# the Tensor engine issues 16 n matmuls instead of 16 NSL. The 1-token gate/up is bound by the Tensor engine's issue
+# rate (~55 ns a matmul of 96 columns), not by its column rate. Each slot's 16 H tiles still accumulate in order into
+# its own PSUM columns, so the result is bit-identical.
+GUT = int(os.environ.get("QWEN3_VL_LOWC_T1_GUT", "4"))
+# QWEN3_VL_LOWC_T1_AFFLATE=1: the slot affinities' broadcast matmuls after the gate/up matmuls in the Tensor engine's
+# program order (they are needed only by the activation), so the first gate/up matmul does not wait behind them
+AFFLATE = os.environ.get("QWEN3_VL_LOWC_T1_AFFLATE", "0") == "1"
 
 
 def nox_enabled() -> bool:
@@ -141,9 +150,18 @@ def moe_lowc_t1(x, gamma, router_w, w_all, eps=1e-6, h=None, ar_mesh=None, fp8_g
     kernel_assert(not AR or (nc == 2 and OUT16 and XMODE == "q4"), "the in-kernel all-reduce needs LNC2, q4, OUT_BF16")
     NSL = TOPK // nc  # slots of this core
     NJ = -(-NSL // 4)  # slot columns per PE column tile
+    GT = GUT != 4
+    if GT:
+        kernel_assert(GUT in (1, 2) and NSL % GUT == 0 and NSL // GUT * W <= 512,
+                      "QWEN3_VL_LOWC_T1_GUT takes 1 or 2 column tiles of <= 512 columns")
+        NJ = NSL // GUT
+
+    def cj(k):  # slot k's PE column tile c and its column block j in that tile
+        return (k // NJ, k % NJ) if GT else (k % 4, k // 4)
     FP8 = fp8_gu_scale is not None  # one constant scale per layer and region
     COL = fp8_col_scale is not None  # per-column scales
     DR = (FP8 or COL) and FP8_DOUBLE_ROW
+    kernel_assert(not GT or not (COL or DR), "QWEN3_VL_LOWC_T1_GUT takes the constant-scale or bf16 experts")
     if FP8 or COL:
         kernel_assert(not (FP8 and COL), "fp8 experts take constant or per-column scales, not both")
         kernel_assert(not MIX or (FP8 and GU % 2 == 0), "bf16 down rows need the constant gate/up scale")
@@ -308,7 +326,7 @@ def moe_lowc_t1(x, gamma, router_w, w_all, eps=1e-6, h=None, ar_mesh=None, fp8_g
         SS = nl.ndarray((P, NJ * W), dtype=fp8_col_scale.dtype, buffer=nl.sbuf)
         nisa.memset(SS, 0.0, engine=nisa.engine.gpsimd)
         for k in range(NSL):
-            c, j = k % 4, k // 4
+            c, j = cj(k)
             _wdma(SS[CW * c : CW * c + 2, j * W : (j + 1) * W], fp8_col_scale.select(dim=0, index=regs[k]),
                   _Q[k % len(_Q)])
     if SPLIT:
@@ -344,20 +362,29 @@ def moe_lowc_t1(x, gamma, router_w, w_all, eps=1e-6, h=None, ar_mesh=None, fp8_g
     ro = [0, 1]
     for a in range(2):
         for j in range(NJ):
+            if GT:  # block j holds slots c * NJ + j, c = 0 .. GUT - 1
+                nisa.tensor_copy(dst=arow[a].ap(pattern=[[NJ * P, 1], [CW, GUT]], offset=j * P + ro[a]),
+                                 src=aff.ap(pattern=[[8, 1], [nc * NJ, GUT]], offset=s + nc * j))
+                continue
             nk = min(4, NSL - 4 * j)
             nisa.tensor_copy(dst=arow[a].ap(pattern=[[NJ * P, 1], [CW, nk]], offset=j * P + ro[a]),
                              src=aff.ap(pattern=[[8, 1], [nc, nk]], offset=s + nc * 4 * j))
     ps_a = nl.ndarray((P, NJ, 2), dtype=nl.float32, buffer=nl.psum)  # [32c + ro[a], j, a] = slot aff
-    for a in range(2):
-        for j in range(NJ):
-            nisa.nc_matmul(ps_a[:, j, a : a + 1], arow[a][:, j, :], onef)
     affs = nl.ndarray((P, NJ, 2), dtype=nl.float32, buffer=nl.sbuf)
-    if FP8:
-        # the weights' scales ride on the affinities (fp8_aff_factor; the silu takes the gate's)
-        nisa.tensor_scalar(dst=affs, data=ps_a, op0=nl.multiply,
-                           operand0=fp8_aff_factor(fp8_gu_scale, fp8_dn_scale, False), engine=nisa.engine.vector)
-    else:
-        nisa.tensor_copy(dst=affs, src=ps_a, engine=nisa.engine.vector)
+
+    def aff_bcast():
+        for a in range(2):
+            for j in range(NJ):
+                nisa.nc_matmul(ps_a[:, j, a : a + 1], arow[a][:, j, :], onef)
+        if FP8:
+            # the weights' scales ride on the affinities (fp8_aff_factor; the silu takes the gate's)
+            nisa.tensor_scalar(dst=affs, data=ps_a, op0=nl.multiply,
+                               operand0=fp8_aff_factor(fp8_gu_scale, fp8_dn_scale, False), engine=nisa.engine.vector)
+        else:
+            nisa.tensor_copy(dst=affs, src=ps_a, engine=nisa.engine.vector)
+
+    if not AFFLATE:
+        aff_bcast()
 
     # gate/up: slot k in column tile k % 4, columns (k // 4) * W; each slot's 16 matmuls together (it lands whole)
     ps_g = nl.ndarray((P, NJ * W), dtype=nl.float32, buffer=nl.psum)
@@ -372,11 +399,20 @@ def moe_lowc_t1(x, gamma, router_w, w_all, eps=1e-6, h=None, ar_mesh=None, fp8_g
             nisa.nc_matmul(ps_g[:, j * W : (j + 1) * W], xq[:, c, 2 * i : 2 * i + 2, :],
                            wgu.ap(pattern=[[NSL * GW, P], [W, 2], [1, W]], offset=k * GW + 2 * i * W),
                            perf_mode=nisa.matmul_perf_mode.double_row, accumulate=(i > 0 or c > 0))
-    for k in range(0 if DR else NSL):
+    for c in range(GUT if GT else 0):
+        # tile c: slots c * NJ .. c * NJ + NJ - 1 side by side (NJ * W moving columns), each H tile one matmul
+        for h1 in range(H1):
+            nisa.nc_matmul(ps_g[CW * c : CW * c + 2, 0 : NJ * W], xn[:, h1, :],
+                           wgu.ap(pattern=[[NSL * wgu.shape[2], P], [wgu.shape[2], NJ], [1, W]],
+                                  offset=c * NJ * wgu.shape[2] + h1 * W),
+                           tile_position=(0, CW * c), tile_size=(P, CW), accumulate=(h1 > 0))
+    for k in range(0 if (DR or GT) else NSL):
         c, j = k % 4, k // 4
         for h1 in range(H1):
             nisa.nc_matmul(ps_g[CW * c : CW * c + 2, j * W : (j + 1) * W], xn[:, h1, :], wgu[:, k, h1 * W : (h1 + 1) * W],
                            tile_position=(0, CW * c), tile_size=(P, CW), accumulate=(h1 > 0))
+    if AFFLATE:
+        aff_bcast()
     # h2[32c + a, j, a * I : (a + 1) * I] = silu(g) * u * aff (rows 32c and 32c + 1 hold the token), else 0
     sg = nl.ndarray((P, NJ, I), dtype=nl.float32, buffer=nl.sbuf)
     gate = ps_g.ap(pattern=[[NJ * W, P], [W, NJ], [1, I]], offset=0)
@@ -402,7 +438,7 @@ def moe_lowc_t1(x, gamma, router_w, w_all, eps=1e-6, h=None, ar_mesh=None, fp8_g
     nisa.tensor_copy(dst=hT, src=pt)
     # down: block b of both H halves in column tile b, rows 32b + a (a = the H half), every slot accumulating
     for k in range(NSL):
-        c, j = k % 4, k // 4
+        c, j = cj(k)
         for b in range(2):
             if Q4:
                 for a in range(2):  # stationary column [h; 0] / [0; h]: H half a only, into row 32 (2a + b)
