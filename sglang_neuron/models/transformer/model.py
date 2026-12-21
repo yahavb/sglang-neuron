@@ -22,6 +22,7 @@ from sglang_neuron.models.transformer import weights
 from sglang_neuron.models.transformer.config import DTYPE, TransformerConfig
 from sglang_neuron.ops.attention.attention_decode_paged import attention_decode_paged, paged_decode_inputs
 from sglang_neuron.ops.attention.attention_decode_paged import residual_enabled as attention_residual_enabled
+from sglang_neuron.ops.attention.attention_decode_paged import hs_residual_enabled
 from sglang_neuron.ops.attention.qkv_paged import qkv_paged
 from sglang_neuron.parallel import collectives as neuron_collectives
 from sglang_neuron.parallel import groups
@@ -166,7 +167,8 @@ class Attention(nn.Module):
         ``resid`` (with ``norm``): the layer's input is x + resid, and this returns (output, x + resid)."""
         from sglang_neuron.utils.neuron_utils import can_run_kernel
 
-        if self.headsplit and resid is None and x.shape[0] == 1 and can_run_kernel(x):
+        hs_resid = resid is not None and hs_residual_enabled()
+        if self.headsplit and (resid is None or hs_resid) and x.shape[0] == 1 and can_run_kernel(x):
             import dataclasses
 
             one = dataclasses.replace(inputs, active_mask=inputs.active_mask[:, :, :1].contiguous(), blk_pre=None)
@@ -179,7 +181,10 @@ class Attention(nn.Module):
                 k_norm=None if self.k_norm is None else self.k_norm.weight.unsqueeze(0),
                 norm_eps=self.norm_eps, cos=cos.t().unsqueeze(-1).contiguous(),
                 sin=sin.t().unsqueeze(-1).contiguous(), k_cache=self.k_cache, v_cache=self.v_cache, inputs=one,
-                softmax_scale=self.scaling)
+                softmax_scale=self.scaling, **({"resid": resid} if hs_resid else {}))
+            if hs_resid:  # QWEN3_VL_MOE_ATTN_HS_RESID: (partial rows, x + resid)
+                part, xs = part
+                return neuron_collectives.all_reduce(self.attn_tp_group, part), xs
             # [2, H]: the caller adds the two rows (DecoderLayer, or the MoE kernel with its residual add)
             return neuron_collectives.all_reduce(self.attn_tp_group, part)
         out = attention_decode_paged(
@@ -261,6 +266,8 @@ class DecoderLayer(nn.Module):
             h, x = self.mlp.residual_forward(x, h)
             if h is None:  # the kernel also did the all-reduce and the layer's last add (QWEN3_VL_MOE_T1_AR)
                 return (x, None) if defer else x
+            if not defer and h.shape[0] == 2 * x.shape[0]:
+                h = h[: x.shape[0]] + h[x.shape[0]:]  # QWEN3_VL_MOE_ATTN_HS_RESID: rows left for the next attention
             return (x, h) if defer else x + h
         x = x + h
         h = self.mlp(self.post_attention_layernorm(x))
@@ -342,7 +349,9 @@ class TransformerForCausalLM(nn.Module):
                                          page=first["block_size"])
             fused_norm = os.environ.get(ATTN_FUSED_NORM_ENV, "0") == "1"
             # QWEN3_VL_MOE_ATTN_RESID: each layer's last residual add is done by the next layer's attention kernel
-            defer = fused_norm and attention_residual_enabled()
+            # QWEN3_VL_MOE_ATTN_HS_RESID: the same, by the 1-row headsplit attention kernel
+            defer = fused_norm and (attention_residual_enabled()
+                                    or (hs_residual_enabled() and hidden.shape[0] == 1 and attn.headsplit))
             pending = None
             for i, layer in enumerate(self.layers):
                 if fused_norm:

@@ -377,8 +377,11 @@ class FusedBlockMoE(FusedExpertsMoE):
             return None, kernel(*args, eps=self.norm.eps, h=h, ar_mesh=mesh, **fp8)
         out, xs = kernel(*args, eps=self.norm.eps, h=h, **fp8)
         red = neuron_collectives.all_reduce(self.attn_tp_group, out.to(x.dtype))
-        if red.shape[0] == 2 * x.shape[0]:  # QWEN3_VL_MOE_T1_NOX: one row a core
+        from sglang_neuron.ops.attention.attention_decode_paged import hs_residual_enabled
+
+        if red.shape[0] == 2 * x.shape[0] and not hs_residual_enabled():  # QWEN3_VL_MOE_T1_NOX: one row a core
             red = red[0:1] + red[1:2]
+        # QWEN3_VL_MOE_ATTN_HS_RESID: the rows stay apart; the next attention kernel (or DecoderLayer) adds them
         return red, xs
 
     def forward(self, x, real=None):

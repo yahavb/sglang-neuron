@@ -80,7 +80,8 @@ def _attention_block_tkg(X, W_qkv, bias_qkv, q_norm, k_norm, norm_eps, cos, sin,
     if W_qkv_b is not None:
         return _attention_headsplit(X, W_qkv, W_qkv_b, bias_qkv, q_norm, k_norm, norm_eps, cos, sin,
                                     active_blocks_table, K_cache, V_cache, attention_mask, kv_cache_update_idx,
-                                    pos_ids, max_context_len, softmax_scale, W_out, W_out_b, rms_gamma, rms_eps)
+                                    pos_ids, max_context_len, softmax_scale, W_out, W_out_b, rms_gamma, rms_eps,
+                                    resid=resid)
 
     qk_norm = q_norm is not None
     from sglang_neuron.ops.attention import attn_hwdge
@@ -145,7 +146,7 @@ def _one_core_view():
 
 def _attention_headsplit(X, W_qkv_a, W_qkv_b, bias_qkv, q_norm, k_norm, norm_eps, cos, sin, active_blocks_table,
                          K_cache, V_cache, attention_mask, kv_cache_update_idx, pos_ids, max_context_len,
-                         softmax_scale, W_out_a, W_out_b, rms_gamma, rms_eps):
+                         softmax_scale, W_out_a, W_out_b, rms_gamma, rms_eps, resid=None):
     import nki.isa as nisa
     import nki.language as nl
     from nkilib.core.utils.kernel_helpers import get_verified_program_sharding_info
@@ -155,6 +156,11 @@ def _attention_headsplit(X, W_qkv_a, W_qkv_b, bias_qkv, q_norm, k_norm, norm_eps
     _, nc, s = get_verified_program_sharding_info("attn_headsplit", (0, 1))
     B, S, H = X.shape
     out = nl.ndarray((2, H), dtype=X.dtype, buffer=nl.shared_hbm)
+    xs = None
+    if resid is not None:
+        # QWEN3_VL_MOE_ATTN_HS_RESID: X + the previous layer's all-reduced MLP rows, summed here (outside the one-core
+        # view, so the stored sum is one shared tensor)
+        X, xs = _hs_residual_in_sbuf(X, resid, s)
     qk_norm = q_norm is not None
     W_qkv, W_out = (W_qkv_a, W_out_a) if s == 0 else (W_qkv_b, W_out_b)
     with attn_hwdge.maybe(), _one_core_view():
@@ -175,7 +181,52 @@ def _attention_headsplit(X, W_qkv_a, W_qkv_b, bias_qkv, q_norm, k_norm, norm_eps
     print(f"KMM attention headsplit traced: core {s} of {nc}, output {tuple(o.shape)} in {o.buffer}",
           file=sys.stderr, flush=True)
     nisa.dma_copy(dst=out[s : s + 1, :], src=o.reshape((1, H)) if tuple(o.shape) != (1, H) else o)
-    return out, K_cache, V_cache
+    return (out, K_cache, V_cache) if xs is None else (out, K_cache, V_cache, xs)
+
+
+def hs_residual_enabled() -> bool:
+    """QWEN3_VL_MOE_ATTN_HS_RESID=1 (with QWEN3_VL_MOE_ATTN_HEADSPLIT, the fused input norm, and the 1-token MoE
+    kernel's QWEN3_VL_MOE_T1_RESID): in the 1-row decode the headsplit attention kernel does the previous layer's last
+    residual add. It takes the residual stream and the previous layer's all-reduced MoE output (with
+    QWEN3_VL_MOE_T1_NOX its two per-core rows, not yet added), forms x + (r0 + r1) on Vector with the graph's two bf16
+    rounds, feeds that to the input RMSNorm and QKV projection from SBUF and stores it for the layer's next residual
+    add. The graph then has nothing between the MoE all-reduce and the attention kernel (today: the row add, the
+    residual add, their DMAs and a core barrier, ~3 us of the ~6 us from the all-reduce's end to the norm in the
+    1-stream profile)."""
+    import os
+
+    return os.environ.get("QWEN3_VL_MOE_ATTN_HS_RESID", "0") == "1"
+
+
+def _hs_residual_in_sbuf(X, R, s):
+    """X [B, 1, H], R [r, H] (r = 1, or 2 rows to add first) @ HBM -> (X + R as the one-core QKV kernel's SBUF input
+    [128, B, H / 128] with [p, b, j] = X[b, p * H / 128 + j], the sum [B, H] @ shared HBM; core s stores its half of
+    the partitions). bf16 rounds as the graph: (r0 + r1), then x + that."""
+    import nki.isa as nisa
+    import nki.language as nl
+
+    B, _, Hd = X.shape
+    P = nl.tile_size.pmax
+    h = Hd // P
+    rows = R.shape[0]
+    xa = nl.ndarray((P, B, h), dtype=X.dtype, buffer=nl.sbuf)
+    nisa.dma_copy(dst=xa, src=X.reshape((B, P, h)).permute((1, 0, 2)), dge_mode=nisa.dge_mode.hwdge,
+                  engine=nisa.engine.sync)
+    ra = nl.ndarray((P, B, h), dtype=R.dtype, buffer=nl.sbuf)
+    nisa.dma_copy(dst=ra, src=R.reshape((rows, P, h)).permute((1, 0, 2))[:, 0:B, :], dge_mode=nisa.dge_mode.hwdge,
+                  engine=nisa.engine.scalar)
+    if rows == 2 * B:
+        rb = nl.ndarray((P, B, h), dtype=R.dtype, buffer=nl.sbuf)
+        nisa.dma_copy(dst=rb, src=R.reshape((rows, P, h)).permute((1, 0, 2))[:, B : 2 * B, :],
+                      dge_mode=nisa.dge_mode.hwdge, engine=nisa.engine.sync)
+        nisa.tensor_tensor(dst=ra, data1=ra, data2=rb, op=nl.add)
+    xsb = nl.ndarray((P, B, h), dtype=X.dtype, buffer=nl.sbuf)
+    nisa.tensor_tensor(dst=xsb, data1=xa, data2=ra, op=nl.add)
+    xs = nl.ndarray((B, Hd), dtype=X.dtype, buffer=nl.shared_hbm)
+    half = P // 2
+    nisa.dma_copy(dst=xs.reshape((B, P, h)).permute((1, 0, 2))[s * half : (s + 1) * half, :, :],
+                  src=xsb[s * half : (s + 1) * half, :, :], dge_mode=nisa.dge_mode.hwdge, engine=nisa.engine.scalar)
+    return xsb, xs
 
 
 def qkvw_early_enabled() -> bool:
@@ -446,6 +497,8 @@ def attention_decode_paged(x: Tensor, *, w_qkv: Tensor, bias_qkv: Tensor | None,
                 max_context_len=inputs.max_context, softmax_scale=softmax_scale, W_out=w_out)
     if inputs.blk_pre is not None and can_run_kernel(x):
         args.update(blk_pre=inputs.blk_pre)
+    if resid is not None and resid.shape[0] == 2 * x.shape[0] and (w_qkv_b is None or not can_run_kernel(x)):
+        resid = resid[: x.shape[0]] + resid[x.shape[0]:]  # the two per-core rows (QWEN3_VL_MOE_ATTN_HS_RESID)
     if resid is not None and not can_run_kernel(x):
         xs = x + resid.unsqueeze(1)
         return attention_decode_paged(xs, **{k: v for k, v in locals().items() if k in _KW}), xs.squeeze(1)
@@ -457,6 +510,12 @@ def attention_decode_paged(x: Tensor, *, w_qkv: Tensor, bias_qkv: Tensor | None,
             args.update(rms_gamma=rms_gamma, rms_eps=rms_eps)
     if not can_run_kernel(x):
         return _torch_attention_decode_paged(x, **args)
+    if resid is not None and w_qkv_b is not None:
+        # QWEN3_VL_MOE_ATTN_HS_RESID: the headsplit kernel adds resid ([1 or 2, H]) to x itself
+        args.pop("blk_pre", None)
+        out, _, _, xs = wrap_nki(_attention_block_tkg)[get_logical_nc_config()](x, W_qkv_b=w_qkv_b, W_out_b=w_out_b,
+                                                                                resid=resid, **args)
+        return out, xs
     if resid is not None:
         out, _, _, xs = wrap_nki(_attention_block_tkg)[get_logical_nc_config()](x, resid=resid.unsqueeze(1), **args)
         return out, xs
