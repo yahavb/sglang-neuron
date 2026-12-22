@@ -98,6 +98,13 @@ LOWC_FP8_SCALE_ENV = "QWEN3_VL_MOE_LOWC_FP8_SCALE"
 # gu_probe / down_probe = only that part rounded through e4m3fn, held in the bf16 packed copy the bf16 kernels read
 # (an accuracy probe: no speed or memory change; MIN_T must stay 1)
 LOWC_FP8_PART_ENV = "QWEN3_VL_MOE_LOWC_FP8_PART"
+# QWEN3_VL_MOE_LOWC_MX=1 (opt-in, default off; with LOWC_FP8=1, the layer scale and PART=all): lowc buckets of
+# QWEN3_VL_MOE_LOWC_MX_MIN_T (default 2) rows and up run gate/up as MXFP8 on nc_matmul_mx (moe_lowc_bf16 mx=True):
+# the gate/up weights in 32-value blocks along H with E8M0 scales, x MX-quantized in the kernel, the down part as the
+# fp8 copy. A second packed copy (quantize_packed_mx, 1.15x the fp8 copy's bytes); the fp8 copy stays for the 1-row
+# kernel. Changes the model's numbers.
+LOWC_MX_ENV = "QWEN3_VL_MOE_LOWC_MX"
+LOWC_MX_MIN_T_ENV = "QWEN3_VL_MOE_LOWC_MX_MIN_T"
 
 
 def lowc_fp8_mode():
@@ -242,6 +249,21 @@ class FusedExpertsMoE(SparseMoE):
                 self.lowc_weight_fp8 = nn.Parameter(torch.empty(local, 128, fp8_width, dtype=torch.float8_e4m3fn),
                                                     requires_grad=False)
                 set_weight_loader(self.lowc_weight_fp8, SafetensorsWeightLoader(transform=packed_fp8))
+                self.lowc_mx = os.environ.get(LOWC_MX_ENV, "0") == "1"
+                if self.lowc_mx:
+                    if self.lowc_fp8_mix or int(os.environ.get(LOWC_MX_MIN_T_ENV, "2")) < 2:
+                        raise ValueError(f"{LOWC_MX_ENV}=1 needs {LOWC_FP8_PART_ENV}=all and {LOWC_MX_MIN_T_ENV} >= 2")
+
+                    def packed_mx(sl, rank):
+                        # the down part at this rank's scale, raised with the fp8 copy's (finalize_lowc_fp8)
+                        q, self.lowc_mx_local_dn = lowc_mod.quantize_packed_mx(gate_up([sl[0]], rank),
+                                                                              down([sl[1]], rank))
+                        return q
+
+                    mx_width = width + hidden // lowc_mod.MX_KC * 2 * rows
+                    self.lowc_weight_mx = nn.Parameter(torch.empty(local, 128, mx_width, dtype=torch.float8_e4m3fn),
+                                                       requires_grad=False)
+                    set_weight_loader(self.lowc_weight_mx, SafetensorsWeightLoader(transform=packed_mx))
         self.ep_prefill = os.environ.get(EP_PREFILL_ENV, "0") == "1"
         if self.ep_prefill:
             self._init_ep_prefill(hidden=self.gate_up_weight.shape[1], intermediate=intermediate)
@@ -300,6 +322,8 @@ class FusedExpertsMoE(SparseMoE):
         copy (QWEN3_VL_MOE_LOWC_FP8) from QWEN3_VL_MOE_LOWC_FP8_MIN_T rows, else the bf16 one."""
         if self.lowc_fp8_col and rows >= int(os.environ.get(LOWC_FP8_MIN_T_ENV, "1")):
             return self.lowc_weight_fp8, {"fp8_col_scale": self.lowc_fp8_scale}
+        if getattr(self, "lowc_mx", False) and rows >= int(os.environ.get(LOWC_MX_MIN_T_ENV, "2")):
+            return self.lowc_weight_mx, {"fp8_gu_scale": 1.0, "fp8_dn_scale": self.lowc_fp8_scales[1], "mx": True}
         if self.lowc_fp8 and rows >= int(os.environ.get(LOWC_FP8_MIN_T_ENV, "1")):
             gu, dn = self.lowc_fp8_scales
             return self.lowc_weight_fp8, {"fp8_gu_scale": gu, "fp8_dn_scale": dn,
@@ -964,6 +988,18 @@ def finalize_lowc_fp8(graphs: dict) -> None:
             rescaled += 1
         for m in modules:
             m.lowc_fp8_scales = (gu, dn)
+        mxm = [m for m in modules if getattr(m, "lowc_mx", False)]
+        if mxm and hasattr(mxm[0], "lowc_mx_local_dn") and mxm[0].lowc_mx_local_dn != dn:
+            # QWEN3_VL_MOE_LOWC_MX: the MX copy's down part to the group's down scale too
+            from sglang_neuron.models.qwen3_vl_moe.moe_lowc_bf16 import requantize_mx_down
+
+            p = mxm[0].lowc_weight_mx
+            q = requantize_mx_down(p.detach().to("cpu"), mxm[0].gate_up_weight.shape[1], mxm[0].lowc_mx_local_dn,
+                                   dn)
+            new = nn.Parameter(q.to(p.device), requires_grad=False)
+            for m in mxm:
+                m._parameters["lowc_weight_mx"] = new
+                m.lowc_mx_local_dn = dn
     logging.getLogger(__name__).info("%s=1: fp8 packed experts in %d MoE layers (%d rescaled to the TP group's "
                                      "scales), first layer's scales %s", LOWC_FP8_ENV, len(names), rescaled,
                                      scales[0].tolist())

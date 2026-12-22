@@ -257,6 +257,101 @@ def fakequant_packed_fp8(packed, gu_cols: int, part: str):
     return out
 
 
+MXQ = 4  # MX x4 packing: 4 fp8 values of the contraction in one element
+MX_KC = 512  # contraction a nc_matmul_mx consumes (128 partitions x 4)
+
+
+def mx_cols(width: int, H: int) -> int:
+    """The gate/up columns W of a quantize_packed_mx row of ``width`` bytes: H / 128 * W gate/up bytes, H / 2 down
+    bytes, H / 512 * W scale bytes."""
+    return (width - H // 2) // (H // P + H // MX_KC)
+
+
+def quantize_packed_mx(gate_up, down, scale_off: int = 7):
+    """QWEN3_VL_MOE_LOWC_MX: served layouts gate_up [E, H, 2, I], down [E, I, H] -> (uint8-valued float8_e4m3fn bytes
+    [E, 128, H / 128 * 2I + H / 2 + H / 512 * 2I], local down scale). One packed row a partition, one DMA an expert:
+
+      [0, GU): gate/up as MXFP8 (nc_matmul_mx's moving layout): byte ((t * 2I + c) * 4 + j) of partition p holds
+           column c (gate 0..I-1, up I..2I-1) of row h = j * H / 4 + t * 128 + p, t = 0 .. H / 512 - 1;
+      [GU, GU + H / 2): the down rows exactly as quantize_packed_fp8 (e4m3fn at one power-of-two scale, returned);
+      [GU + H / 2, ...): the E8M0 scale bytes (t * 2I + c) of group g (partitions 8g .. 8g + 7, the 4 slots j) on
+           partition 32 (g // 4) + g % 4 (zero on the other partitions), the SBUF quadrant layout nc_matmul_mx reads.
+
+    Scale of a group: 2^(floor(log2 amax) - scale_off); 7 keeps every value within e4m3fn's range (8, OCP's choice,
+    rounds the top binade to 448)."""
+    import torch
+
+    E, H, _, I = gate_up.shape
+    W = 2 * I
+    NT = H // MX_KC
+    gu = gate_up.reshape(E, H, W).float()
+    # [E, j, t, p, c] -> [E, p, t, c, j]
+    g = gu.reshape(E, MXQ, NT, P, W).permute(0, 3, 2, 4, 1).contiguous()
+    grp = g.reshape(E, P // 8, 8, NT, W, MXQ)
+    amax = grp.abs().amax(dim=(2, 5))  # [E, 16, NT, W]
+    ex = torch.floor(torch.log2(amax.clamp_min(2.0 ** -120))) - scale_off
+    ex = torch.where(amax > 0, ex, torch.full_like(ex, -127.0)).clamp(-127, 127)
+    q = (grp / torch.exp2(ex)[:, :, None, :, :, None]).clamp(-FP8_MAX, FP8_MAX).to(torch.float8_e4m3fn)
+    gub = q.reshape(E, P, NT * W * MXQ).view(torch.uint8)
+    sc = (ex + 127).to(torch.uint8)  # [E, 16, NT, W]
+    scb = torch.zeros(E, P, NT * W, dtype=torch.uint8)
+    rows = torch.tensor([32 * (r // 4) + r % 4 for r in range(P // 8)])
+    scb[:, rows] = sc.reshape(E, P // 8, NT * W)
+    packed = pack_expert_weights(gate_up, down)
+    gu_cols = H // P * W
+    qd, (_, s_dn) = quantize_packed_fp8(packed, gu_cols)
+    dnb = qd[..., gu_cols:].contiguous().view(torch.uint8)
+    out = torch.cat([gub, dnb, scb], dim=-1).contiguous()
+    return out.view(torch.float8_e4m3fn), s_dn
+
+
+def mx_dequant_gate_up(q, H: int):
+    """Inverse of quantize_packed_mx's gate/up part (CPU check): [E, 128, width] -> fp32 [E, H, 2I]."""
+    import torch
+
+    E, _, width = q.shape
+    W = mx_cols(width, H)
+    NT = H // MX_KC
+    GU = H // P * W
+    b = q.view(torch.uint8)
+    vals = b[..., :GU].contiguous().view(torch.float8_e4m3fn).float().reshape(E, P // 8, 8, NT, W, MXQ)
+    rows = torch.tensor([32 * (r // 4) + r % 4 for r in range(P // 8)])
+    sc = b[..., GU + H // 2:][:, rows].float().reshape(E, P // 8, 1, NT, W, 1)
+    vals = (vals * torch.exp2(sc - 127)).reshape(E, P, NT, W, MXQ)
+    return vals.permute(0, 4, 2, 1, 3).reshape(E, H, W)
+
+
+def requantize_mx_down(q, H: int, local: float, group: float):
+    """quantize_packed_mx's bytes with the down part moved from the ``local`` to the ``group`` power-of-two scale."""
+    import torch
+
+    E, _, width = q.shape
+    GU = H // P * mx_cols(width, H)
+    out = q.view(torch.uint8).clone()
+    dn = q.view(torch.uint8)[..., GU : GU + H // 2].contiguous().view(torch.float8_e4m3fn).float()
+    out[..., GU : GU + H // 2] = (dn * (local / group)).to(torch.float8_e4m3fn).view(torch.uint8)
+    return out.view(torch.float8_e4m3fn).contiguous()
+
+
+def mx_stationary_x(xT, H1, R, r0=0, TT=None):
+    """x^T [128, H1, TT] (h = h1 * 128 + p; token columns r0 .. r0 + R) -> MXFP8 stationaries ([128, H / 512, 128] x4,
+    [128, H / 512, 128] uint8 scales): PE column group c (columns 32c .. 32c + R) of each holds the same R token
+    columns (zeros past R), so one matmul writes the same rows to all four partition groups. Element (p, t, col) packs
+    h = j * H / 4 + t * 128 + p (j = 0..3), quantize_packed_mx's order."""
+    TT = R if TT is None else TT
+    NT = H1 // MXQ
+    swz = nl.ndarray((P, NT, P, MXQ), dtype=nl.bfloat16, buffer=nl.sbuf)
+    nisa.memset(swz, 0.0, engine=nisa.engine.gpsimd)
+    for j in range(MXQ):
+        # swz[p, t, 32c + r, j] = xT[p, j * NT + t, r0 + r]
+        nisa.tensor_copy(dst=swz.ap(pattern=[[NT * P * MXQ, P], [P * MXQ, NT], [CW * MXQ, CT], [MXQ, R]], offset=j),
+                         src=xT.ap(pattern=[[H1 * TT, P], [TT, NT], [0, CT], [1, R]], offset=j * NT * TT + r0))
+    xq = nl.ndarray((P, NT, P), dtype=nl.float8_e4m3fn_x4, buffer=nl.sbuf)
+    xs = nl.ndarray((P, NT, P), dtype=nl.uint8, buffer=nl.sbuf)
+    nisa.quantize_mx(dst=xq, src=swz.reshape((P, NT, P * MXQ)), dst_scale=xs)
+    return xq, xs
+
+
 def fp8_aff_factor(fp8_gu_scale: float, fp8_dn_scale: float, silu_exp: bool) -> float:
     """The constant the slot affinities carry with fp8 weights: h = silu(s_gu g) * (s_gu u) * aff, then down = (fp8 *
     s_dn): s_gu * s_dn on the affinities, the gate's s_gu inside the silu (the activation's scale). SILU_EXP computes
@@ -465,21 +560,32 @@ def _wide_affs(tp, msl, E, NS, chunks, aff_scale):
 
 @nki.jit
 def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6, fp8_gu_scale=None, fp8_dn_scale=None, fp8_col_scale=None,
-                  fp8_down_bf16=False, h=None):
+                  fp8_down_bf16=False, h=None, mx=False):
     """x [T, H] bf16 (pre-norm), gamma [1, H], router_w [H, E] bf16, w_all [E, 128, H / 128 * 2I + H / 2] bf16
     (pack_expert_weights of the served gate_up / down), or float8_e4m3fn (quantize_packed_fp8) with its two scales as
     fp8_gu_scale / fp8_dn_scale, or with its per-column scales as fp8_col_scale [E, 2, 2I] (quantize_packed_fp8_col).
     fp8_down_bf16 (with the constant scales): w_all is quantize_packed_gu_fp8's layout, e4m3fn gate/up and the down
     rows' bf16 bytes (viewed as bf16 in SBUF; fp8_dn_scale 1.0). Returns the fp32 partial [T, H]. With ``h`` [T, H]
-    (QWEN3_VL_LOWC_RESID): the block's input is x + h, and the kernel returns (partial, x + h)."""
+    (QWEN3_VL_LOWC_RESID): the block's input is x + h, and the kernel returns (partial, x + h). ``mx``
+    (QWEN3_VL_MOE_LOWC_MX): w_all is quantize_packed_mx's layout (MXFP8 gate/up with its block scales in each row,
+    the down rows as the constant-scale fp8 copy), fp8_gu_scale 1.0 and fp8_dn_scale the down scale; gate/up runs as
+    nc_matmul_mx with x MX-quantized on Vector."""
     T, H = x.shape
     E = router_w.shape[1]
     H1 = H // P
     MIX = fp8_down_bf16  # fp8 gate/up, bf16 down bytes (H bytes: H / 2 bf16 columns)
-    GU = w_all.shape[2] - (H if MIX else H // 2)  # gate/up columns of a packed row
-    W = GU // H1
+    if mx:
+        # MXFP8 gate/up bytes, the down bytes, then the scale bytes (quantize_packed_mx)
+        W = mx_cols(w_all.shape[2], H)
+        GU = H1 * W
+        MXS = H // MX_KC * W  # scale bytes a row
+        kernel_assert(GU + H // 2 + MXS == w_all.shape[2], f"mx: bad packed width {w_all.shape[2]}")
+    else:
+        GU = w_all.shape[2] - (H if MIX else H // 2)  # gate/up columns of a packed row
+        W = GU // H1
+        MXS = 0
     I = W // 2
-    WC = GU + (H if MIX else H // 2)
+    WC = GU + (H if MIX else H // 2) + MXS
     WD = WIDE and T > CW // 2  # the wide layout (QWEN3_VL_LOWC_WIDE)
     kernel_assert(T <= (WIDE_MAX if WD else CW // 2) and E == P and w_all.shape[1] == P and GU == H1 * W and W <= P,
                   f"need T <= 16 (64 with QWEN3_VL_LOWC_WIDE=1), E == 128, 2I <= 128 (T={T}, E={E}, I={I})")
@@ -504,8 +610,10 @@ def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6, fp8_gu_scale=None, fp8_dn
         kernel_assert(not FP8 or fp8_dn_scale is not None, "fp8 experts need both scales")
         kernel_assert(not DR or H1 % 2 == 0, "fp8 double-row gate/up pairs the H tiles")
         kernel_assert(not WD or not (COL or DR), "QWEN3_VL_LOWC_WIDE: constant fp8 scales only, not double-row")
+        kernel_assert(not mx or (FP8 and not (COL or DR or MIX or WSPLIT) and NCH == 1),
+                      "mx: constant down scale, not col / double-row / bf16 down / WSPLIT, T <= 32")
         print(f"MOE_LOWC trace: T={T} wide={int(WD)} fp8=1 scale={'col' if COL else 'layer'} down_bf16={int(MIX)} "
-              f"double_row={int(DR)} "
+              f"double_row={int(DR)} mx={int(mx)} "
               f"gu_scale={fp8_gu_scale} dn_scale={fp8_dn_scale}", file=sys.stderr, flush=True)
 
     # NBUF main weight buffers (main tile t in buffer t % NBUF) and one overflow buffer, cleared once (its loads are
@@ -591,6 +699,9 @@ def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6, fp8_gu_scale=None, fp8_dn
                             aff_scale=fp8_aff_factor(fp8_gu_scale, fp8_dn_scale, SILU_EXP) if FP8 else None,
                             lg_scale=rcol, chunks=chunks)
     xq = fp8_stationary_x(xT, H1, 2 * T, w_all.dtype) if DR else None
+    if mx:
+        # the same token columns in every PE column group (2T rows: the tokens twice; wide: the one chunk's rows)
+        xmx = mx_stationary_x(xT, H1, chunks[0][1], chunks[0][0], T) if WD else mx_stationary_x(xT, H1, 2 * T)
     if COL:
         # SS[32c + r, 2I j + n] = scale row n of slot 4j + c (r < 2T), the gate/up output layout: the one-hot slot
         # matrix times the scale rows on the PE (exact: 0/1 times powers of two), 5 slot columns a PSUM bank
@@ -629,11 +740,16 @@ def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6, fp8_gu_scale=None, fp8_dn
         # wide: [32q + t, ch, j] = token t0 + t of chunk ch, column 512q + j (q = 2a + b: down half a, 512-column
         # block b of it); gate/up [32c + t, ch, ...] per chunk; transposes [r, ch, j, a, 32c + t]
         acc = nl.ndarray((P, NCH, OCH), dtype=nl.float32, buffer=nl.psum)
-        ps_g = [nl.ndarray((P, NCH, TJ * W), dtype=nl.float32, buffer=nl.psum) for _ in range(2)]
+        ps_g = [nl.ndarray((P, NCH, TJ * W), dtype=nl.float32, buffer=nl.psum) for _ in range(2)] if not mx else None
         ps_t = [nl.ndarray((W, NCH, TJ, 2, P), dtype=nl.bfloat16, buffer=nl.psum) for _ in range(2)]
     else:
         acc = nl.ndarray((P, OCH), dtype=nl.float32, buffer=nl.psum)
-        ps_g = [nl.ndarray((P, TJ * W), dtype=nl.float32, buffer=nl.psum) for _ in range(2)]
+        ps_g = [nl.ndarray((P, TJ * W), dtype=nl.float32, buffer=nl.psum) for _ in range(2)] if not mx else None
+    if mx:
+        # MX gate/up: matmul j of a tile moves slots 4j .. 4j + 3 (column block c = slot 4j + c), one PSUM bank each;
+        # every partition group gets all four slots, and group c keeps slot 4j + c (mx_select)
+        kernel_assert(CT * W <= OCH, "mx: four slots' gate/up columns must fit a PSUM bank")
+        ps_g = [nl.ndarray((P, TJ, OCH), dtype=nl.float32, buffer=nl.psum) for _ in range(2)]
         ps_t = [nl.ndarray((W, TJ, P), dtype=nl.bfloat16, buffer=nl.psum) for _ in range(2)]
     nisa.memset(acc, 0.0, engine=nisa.engine.vector)
     NS4 = NS // CT
@@ -658,6 +774,23 @@ def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6, fp8_gu_scale=None, fp8_dn
     # partitions 32c .. 32c + 2T (the tokens twice), the four column tiles side by side, so the elementwise ops run on
     # all 128 partitions (four slots at once) and nothing is summed across partitions.
     def gate_up(wb, ns, ps):
+        if mx:
+            xq_, xs_ = xmx
+            WC4 = WC // MXQ
+            wq = wb.view(nl.float8_e4m3fn_x4)
+            wsc = wb.view(nl.uint8)
+            NTB = H // MX_KC
+            for t in range(NTB):
+                for jj in range(-(-ns // CT)):
+                    m = min(CT, ns - CT * jj)
+                    nisa.nc_matmul_mx(
+                        dst=ps[:, jj, 0 : m * W], stationary=xq_[:, t, :],
+                        moving=wq.ap(pattern=[[TMAX * WC4, P], [WC4, m], [1, W]], offset=CT * jj * WC4 + t * W),
+                        stationary_scale=xs_[:, t, :],
+                        moving_scale=wsc.ap(pattern=[[TMAX * WC, P], [WC, m], [1, W]],
+                                            offset=CT * jj * WC + GU + H // 2 + t * W),
+                        accumulate=(t > 0))
+            return
         if DR:
             # H tiles 2i, 2i + 1 in one matmul (rows W apart in a slot's packed row, a multiple of 32), no column
             # tiling: column tile c's stationary is zero outside columns 32c .. 32c + 2T, so its slots land on
@@ -800,10 +933,20 @@ def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6, fp8_gu_scale=None, fp8_dn
         nb, _, nns = tile(i)
         gate_up(nb, nns, ps_g[i % 2])
 
+    def mx_select(pm, ns):
+        # sel[32c + r, j, :] = slot 4j + c's gate/up columns (the layout the bf16 path's PSUM has), one copy a group
+        sel = nl.ndarray((P, TJ, W), dtype=nl.float32, buffer=nl.sbuf)
+        for c in range(min(CT, ns)):
+            njc = len(range(c, ns, CT))
+            eng = nisa.engine.vector if c % 2 == 0 else nisa.engine.scalar
+            nisa.tensor_copy(dst=sel[CW * c : CW * c + CW, 0:njc, :],
+                             src=pm[CW * c : CW * c + CW, 0:njc, c * W : (c + 1) * W], engine=eng)
+        return sel
+
     def dn_at(i):
         kind, t = order[i]
         wb, k0, ns = tile(i)
-        down(wb, k0, ns, ps_g[i % 2], ps_t[i % 2])
+        down(wb, k0, ns, mx_select(ps_g[i % 2], ns) if mx else ps_g[i % 2], ps_t[i % 2])
         if kind == "o" and t + NOB < len(ovf):
             issue(obufs[t % NOB], *ovf[t + NOB], qmap=_OQ)
 
