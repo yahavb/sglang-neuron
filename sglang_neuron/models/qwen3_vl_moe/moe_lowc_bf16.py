@@ -860,7 +860,9 @@ def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6, fp8_gu_scale=None, fp8_dn
         nisa.tensor_copy(dst=kl, src=kl_i)
         koff = nl.ndarray((E, 1), dtype=nl.float32, buffer=nl.sbuf)
         nisa.memset(koff, float(nc * SP))
-        # distinct experts D (all cores); this core's tile i past the prefix is reached when s + nc (SP + TL i) < D
+        # distinct experts D (all cores). Both cores run the same trip count, core 0's (the larger share: tile i past
+        # the prefix is reached when nc (SP + TL i) < D): different counts on the two cores hang the device (its
+        # loop end syncs them); core 1's extra tile, if any, has no routed slot and adds zeros
         ones_e = nl.ndarray((E, 1), dtype=nl.float32, buffer=nl.sbuf)
         nisa.memset(ones_e, 1.0)
         ps_d = nl.ndarray((1, 1), dtype=nl.float32, buffer=nl.psum)
@@ -869,7 +871,7 @@ def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6, fp8_gu_scale=None, fp8_dn
         nisa.tensor_copy(dst=d_sb, src=ps_d)
         NL = max(1, -(-(NS - SP) // TL))
         thr_i = nl.ndarray((1, NL), dtype=nl.int32, buffer=nl.sbuf)
-        nisa.iota(thr_i, pattern=[[nc * TL, NL]], offset=s + nc * SP, channel_multiplier=0)
+        nisa.iota(thr_i, pattern=[[nc * TL, NL]], offset=nc * SP, channel_multiplier=0)
         thr = nl.ndarray((1, NL), dtype=nl.float32, buffer=nl.sbuf)
         nisa.tensor_copy(dst=thr, src=thr_i)
         lt = nl.ndarray((1, NL), dtype=nl.float32, buffer=nl.sbuf)
