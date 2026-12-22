@@ -38,6 +38,11 @@ class _NisaHwdge:
             # QWEN3_VL_MOE_ATTN_HWDGE_QMAP (e.g. "sa"): the issuing queue of the n-th swapped load is QMAP[n % len]
             # (s = Sync, a = Scalar), so the weight loads go out on several hardware DMA queues at once
             qmap = os.environ.get("QWEN3_VL_MOE_ATTN_HWDGE_QMAP", "")
+            # QWEN3_VL_MOE_ATTN_QKV_WQ (opt-in, e.g. "a"): the same queue map for the QKV weight loads only, which
+            # takes precedence over QMAP for them (26-row verify profile: the Sync queue waits ~13 us for the K
+            # gather to finish, so QKV weights issued on Sync land only at ~22 us and the QKV matmul waits on them)
+            if self._tag == "qkv_tkg" and os.environ.get("QWEN3_VL_MOE_ATTN_QKV_WQ", ""):
+                qmap = os.environ["QWEN3_VL_MOE_ATTN_QKV_WQ"]
             if qmap and kwargs.get("engine") is None:
                 eng = {"s": "sync", "a": "scalar"}[qmap[self.calls % len(qmap)]]
                 kwargs["engine"] = getattr(self._nisa.engine, eng)
