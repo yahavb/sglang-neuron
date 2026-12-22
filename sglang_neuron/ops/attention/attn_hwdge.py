@@ -968,6 +968,8 @@ def kgat():
               file=sys.stderr, flush=True)
         return n_f, n_b
 
+    # the patched _compute_qk_matmul runs on a copy of the module globals: patch both
+    g["_compute_dma_batch_params"] = patched_bp
     mod._compute_qk_matmul = g["_compute_qk_matmul"]
     mod._compute_dma_batch_params = patched_bp
     try:
