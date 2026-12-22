@@ -745,12 +745,12 @@ def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6, fp8_gu_scale=None, fp8_dn
     else:
         acc = nl.ndarray((P, OCH), dtype=nl.float32, buffer=nl.psum)
         ps_g = [nl.ndarray((P, TJ * W), dtype=nl.float32, buffer=nl.psum) for _ in range(2)] if not mx else None
+        ps_t = [nl.ndarray((W, TJ, P), dtype=nl.bfloat16, buffer=nl.psum) for _ in range(2)]
     if mx:
         # MX gate/up: matmul j of a tile moves slots 4j .. 4j + 3 (column block c = slot 4j + c), one PSUM bank each;
         # every partition group gets all four slots, and group c keeps slot 4j + c (mx_select)
         kernel_assert(CT * W <= OCH, "mx: four slots' gate/up columns must fit a PSUM bank")
         ps_g = [nl.ndarray((P, TJ, OCH), dtype=nl.float32, buffer=nl.psum) for _ in range(2)]
-        ps_t = [nl.ndarray((W, TJ, P), dtype=nl.bfloat16, buffer=nl.psum) for _ in range(2)]
     nisa.memset(acc, 0.0, engine=nisa.engine.vector)
     NS4 = NS // CT
 
