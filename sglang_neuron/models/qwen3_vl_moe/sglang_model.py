@@ -102,7 +102,7 @@ LOWC_FP8_PART_ENV = "QWEN3_VL_MOE_LOWC_FP8_PART"
 # QWEN3_VL_MOE_LOWC_MX_MIN_T (default 2) rows and up run gate/up as MXFP8 on nc_matmul_mx (moe_lowc_bf16 mx=True):
 # the gate/up weights in 32-value blocks along H with E8M0 scales, x MX-quantized in the kernel, the down part as the
 # fp8 copy. A second packed copy (quantize_packed_mx, 1.15x the fp8 copy's bytes); the fp8 copy stays for the 1-row
-# kernel. Changes the model's numbers.
+# kernel (MX_MIN_T=1 runs 1-row buckets on MX too when QWEN3_VL_MOE_LOWC_T1 is off). Changes the model's numbers.
 LOWC_MX_ENV = "QWEN3_VL_MOE_LOWC_MX"
 LOWC_MX_MIN_T_ENV = "QWEN3_VL_MOE_LOWC_MX_MIN_T"
 
@@ -251,8 +251,10 @@ class FusedExpertsMoE(SparseMoE):
                 set_weight_loader(self.lowc_weight_fp8, SafetensorsWeightLoader(transform=packed_fp8))
                 self.lowc_mx = os.environ.get(LOWC_MX_ENV, "0") == "1"
                 if self.lowc_mx:
-                    if self.lowc_fp8_mix or int(os.environ.get(LOWC_MX_MIN_T_ENV, "2")) < 2:
-                        raise ValueError(f"{LOWC_MX_ENV}=1 needs {LOWC_FP8_PART_ENV}=all and {LOWC_MX_MIN_T_ENV} >= 2")
+                    t1 = os.environ.get(LOWC_T1_ENV, "0") == "1"
+                    if self.lowc_fp8_mix or int(os.environ.get(LOWC_MX_MIN_T_ENV, "2")) < (2 if t1 else 1):
+                        raise ValueError(f"{LOWC_MX_ENV}=1 needs {LOWC_FP8_PART_ENV}=all and {LOWC_MX_MIN_T_ENV} >= 2 "
+                                         f"({LOWC_T1_ENV}=1: the 1-row kernel reads the fp8 copy)")
 
                     def packed_mx(sl, rank):
                         # the down part at this rank's scale, raised with the fp8 copy's (finalize_lowc_fp8)
