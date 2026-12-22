@@ -123,6 +123,10 @@ WIDE_MAX = 2 * CW
 # one loop
 DYN_MODE = int(os.environ.get("QWEN3_VL_LOWC_DYN", "0"))
 DYN = DYN_MODE > 0
+# QWEN3_VL_LOWC_DNHALF=1 (measurement only, wrong output; wide layout): the down matmuls of odd slots are not issued, so
+# the Tensor engine runs half the down instructions with every load and every h op kept: the time ceiling of a down
+# projection with two slots stacked on the contraction rows (96 of 128 rows used instead of 48)
+DNHALF = os.environ.get("QWEN3_VL_LOWC_DNHALF", "0") == "1"
 
 
 def tile_slots(T):
@@ -718,6 +722,8 @@ def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6, fp8_gu_scale=None, fp8_dn
             hT = nl.ndarray((W, nj, 2, P), dtype=nl.bfloat16, buffer=nl.sbuf)
             nisa.tensor_copy(dst=hT, src=pt[:, ch, 0:nj])
             for k in range(ns):
+                if DNHALF and k % 2:
+                    continue
                 c, j = k % CT, k // CT
                 for a in range(2):
                     for b in range(2):
