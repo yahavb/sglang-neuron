@@ -127,6 +127,9 @@ DYN = DYN_MODE > 0
 # the Tensor engine runs half the down instructions with every load and every h op kept: the time ceiling of a down
 # projection with two slots stacked on the contraction rows (96 of 128 rows used instead of 48)
 DNHALF = os.environ.get("QWEN3_VL_LOWC_DNHALF", "0") == "1"
+# QWEN3_VL_LOWC_GUHALF=1 (measurement only, wrong output; wide layout): gate/up runs only the even H tiles (half its
+# matmuls and stationary loads, every load kept): the time ceiling of a gate/up half as costly on the Tensor engine
+GUHALF = os.environ.get("QWEN3_VL_LOWC_GUHALF", "0") == "1"
 
 
 def tile_slots(T):
@@ -676,7 +679,7 @@ def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6, fp8_gu_scale=None, fp8_dn
             return
         if WD:
             for ch, (t0, tc) in enumerate(chunks):
-                for h1 in range(H1):
+                for h1 in range(0, H1, 2 if GUHALF else 1):
                     for c in range(min(CT, ns)):
                         nj = len(range(c, ns, CT))
                         nisa.nc_matmul(ps[CW * c : CW * c + tc, ch, 0 : nj * W], xT[:, h1, t0 : t0 + tc],
