@@ -699,6 +699,17 @@ def blk_prep(pre):
         nisa.dma_copy(dst=sb, src=flat[nl.ds(2 * c * 128, 128), :], dge_mode=nisa.dge_mode.hwdge,
                       engine=nisa.engine.sync)
         bufs.active_blocks_sb = sb
+        if kgat_mode() == "page" and atp.use_dma_transpose and R == 16:
+            # KGAT page: signed sub-block ids (page * 16 + j, negative when inactive) -> page ids, inactive -> one past
+            # the last page (out of range: that page's DMA is skipped)
+            n_pages = bufs.k_prior_reshaped.shape[0] // R
+            neg = sbm.alloc_stack((128, B), dtype=nl.int32, buffer=nl.sbuf)
+            nisa.tensor_scalar(dst=neg, data=sb, op0=nl.less, operand0=0, op1=nl.multiply, operand1=(n_pages + 1) * R)
+            tmp = sbm.alloc_stack((128, B), dtype=nl.int32, buffer=nl.sbuf)
+            nisa.tensor_tensor(dst=tmp, data1=sb, data2=neg, op=nl.add)
+            pg = sbm.alloc_stack((128, B), dtype=nl.int32, buffer=nl.sbuf)
+            nisa.tensor_scalar(dst=pg, data=tmp, op0=nl.right_shift, operand0=4)
+            bufs._kg_pg = pg
         if atp.use_dma_transpose or not atp.use_v_dma_skipping:
             sp = sbm.alloc_stack((128, B), dtype=nl.int32, buffer=nl.sbuf)
             nisa.dma_copy(dst=sp, src=flat[nl.ds((2 * c + 1) * 128, 128), :], dge_mode=nisa.dge_mode.hwdge,
@@ -822,8 +833,154 @@ def iota_early():
         print(f"KMM attention mask iota early: {dict(used)}", file=sys.stderr, flush=True)
 
 
+def kgat_mode() -> str:
+    """QWEN3_VL_MOE_ATTN_KGAT=<mode> (opt-in, unset = nkilib's K load): how attention_tkg gathers a decode row's
+    K prior when it takes the DMA-transpose path (block KV, 8-token sub-blocks, one fold a row a core, prior split over
+    the LNC2 cores). nkilib groups rows into one indirect DMA transpose only by a divisor of the batch at <= 64
+    tokens a call, so 13 rows (prime) are 13 software-DGE calls of 256 KB, each with its own GpSimd descriptor
+    generation (~1 us), and the K data lands 0-22 us into the 26-row verify layer.
+      split: rows in groups of QWEN3_VL_MOE_ATTN_KGAT_ROWS (default 8, i.e. 64 tokens) and a short last group
+             (13 = 8 + 5), each group one indirect transpose; k_sb keeps nkilib's batch-interleaved layout for 8 rows.
+      page:  one hardware-DGE direct DMA transpose a 128-token page (16 sub-blocks, 32 KB) at a register address from
+             the host block table (8 a row a core), queued on the Sync/Scalar hardware queues instead of GpSimd;
+             pages past the row's new token are skipped (oob skip: their sub-block ids are negative) and the
+             attention mask already drops those positions. k_sb is written in nkilib's per-row layout.
+    Exact: the same K values in the same k_sb columns."""
+    m = os.environ.get("QWEN3_VL_MOE_ATTN_KGAT", "")
+    return m if m in ("split", "page") else ""
+
+
+def _kgat_rows() -> int:
+    try:
+        return max(1, int(os.environ.get("QWEN3_VL_MOE_ATTN_KGAT_ROWS", "8")))
+    except ValueError:
+        return 8
+
+
+_KGAT_SPLIT_SRC = [
+    ("""                    k_dma_batch_size = k_dma_batch_n_folds * k_dma_batch_n_batches
+                    idx_start = i_b * num_folds_this_tile + i_fold_rel
+
+                    blks_u32 = (bufs.active_blocks_sb_u32).slice(
+                        dim=1, start=idx_start, end=idx_start + k_dma_batch_size
+                    )""",
+     """                    k_dma_batch_size = k_dma_batch_n_folds * k_dma_batch_n_batches
+                    idx_start = i_b * num_folds_this_tile + i_fold_rel
+                    # KGAT split: the last group of a non-divisor batch gathers only its live rows
+                    _kg_live = k_dma_batch_n_folds * min(k_dma_batch_n_batches, atp.bs - i_b)
+
+                    blks_u32 = (bufs.active_blocks_sb_u32).slice(
+                        dim=1, start=idx_start, end=idx_start + _kg_live
+                    )"""),
+    ("""                            .reshape_dim(1, (k_block_len_row_tiled, k_dma_batch_size * TC.p_max))
+                            .expand_dim(1)""",
+     """                            .reshape_dim(1, (k_block_len_row_tiled, k_dma_batch_size * TC.p_max))
+                            .slice(2, start=0, end=_kg_live * TC.p_max)
+                            .expand_dim(1)"""),
+    ("""                                    TC.p_max * k_dma_batch_size,
+                                ],""",
+     """                                    TC.p_max * _kg_live,
+                                ],"""),
+]
+
+_KGAT_PAGE_SRC = [
+    ("""                    # Skip non-leading folds/batches within a batched group.
+                    if i_fold_rel % k_dma_batch_n_folds != 0:""",
+     """                    # KGAT page: one hardware-DGE direct transpose a 128-token page at a register address
+                    if _kgat_page_row(k_sb, bufs, atp, cfg, TC, i_b, num_folds_this_tile, k_dma_batch_n_batches,
+                                      k_block_len_row_tiled):
+                        continue
+                    # Skip non-leading folds/batches within a batched group.
+                    if i_fold_rel % k_dma_batch_n_folds != 0:"""),
+]
+
+
+def _kgat_page_row(k_sb, bufs, atp, cfg, TC, i_b, n_folds, n_batches, kblr):
+    import nki.isa as nisa
+    import nki.language as nl
+
+    R = atp.blk_cache_resize_factor
+    n_sub = bufs.k_prior_reshaped.shape[0]
+    if not (n_folds == 1 and n_batches == 1 and atp.qk_row_tile_factor == 1 and cfg.d_head == TC.p_max
+            and not cfg.fp8_packed and not atp.is_fp8_kv and R == 16 and kblr * R == TC.p_max
+            and n_sub % R == 0 and getattr(atp, "sprior_n_prgs", 1) == 2):
+        if not getattr(bufs, "_kg_skip_said", False):
+            print(f"KMM attention K gather page skipped (folds {n_folds}, rows a call {n_batches}, R {R}, "
+                  f"row tile {atp.qk_row_tile_factor})", file=sys.stderr, flush=True)
+            bufs._kg_skip_said = True
+        return False
+    pages_per_core = TC.p_max // R  # 8 pages (128 sub-blocks) a row a core
+    pg = getattr(bufs, "_kg_pg", None)
+    if pg is None:
+        if not getattr(bufs, "_kg_skip_said", False):
+            print("KMM attention K gather page skipped (no host block table)", file=sys.stderr, flush=True)
+            bufs._kg_skip_said = True
+        return False
+    if not getattr(bufs, "_kg_said", False):
+        print(f"KMM attention K gather: page transposes on the hardware DGE, {pages_per_core} pages a row a core, "
+              f"bs {atp.bs}", file=sys.stderr, flush=True)
+        bufs._kg_said = True
+    k5 = bufs.k_prior_reshaped.reshape((n_sub // R, R, 1, kblr, cfg.d_head))
+    for g in range(pages_per_core):
+        reg = nisa.register_alloc()
+        nisa.register_load(reg, pg[g * R:g * R + 1, i_b:i_b + 1])
+        dst = (k_sb.slice(1, start=0, end=kblr * TC.p_max).reshape_dim(1, (kblr, TC.p_max))
+               .slice(2, start=g * R, end=(g + 1) * R).expand_dim(1))
+        nisa.dma_transpose(dst=dst, src=k5.select(dim=0, index=reg), axes=(3, 1, 2, 0),
+                           dge_mode=nisa.dge_mode.hwdge, oob_mode=nisa.oob_mode.skip)
+    return True
+
+
+@contextlib.contextmanager
+def kgat():
+    import importlib
+    import inspect
+    import linecache
+
+    mod = importlib.import_module("nkilib.core.attention.attention_tkg")
+    mode = kgat_mode()
+    orig_fn = mod._compute_qk_matmul
+    orig_bp = mod._compute_dma_batch_params
+    src = inspect.getsource(orig_fn)
+    for old, new in (_KGAT_SPLIT_SRC if mode == "split" else _KGAT_PAGE_SRC):
+        if src.count(old) != 1:
+            print(f"KMM attention K gather {mode}: nkilib source changed, left as is", file=sys.stderr, flush=True)
+            yield
+            return
+        src = src.replace(old, new)
+    fname = f"<kgat_{mode}_compute_qk_matmul>"
+    linecache.cache[fname] = (len(src), None, src.splitlines(True), fname)
+    g = dict(mod.__dict__)
+    g["_kgat_page_row"] = _kgat_page_row
+    exec(compile(src, fname, "exec"), g)
+    rows = _kgat_rows()
+
+    def patched_bp(num_folds, bs, granularity, cap, sbm, batching_cap=64):
+        n_f, n_b = orig_bp(num_folds, bs, granularity, cap, sbm, batching_cap)
+        # the K load is the only caller with nkilib's K caps (64 on trn3, 32 on trn2); V passes 128 / 160
+        if cap not in (32, 64):
+            return n_f, n_b
+        if mode == "page":
+            n_f, n_b = 1, 1
+        elif num_folds == 1 and n_b == 1 and bs > 1:
+            n_b = min(bs, rows, max(1, cap // granularity))
+        print(f"KMM attention K gather {mode}: folds {num_folds} x bs {bs} -> {n_f} folds x {n_b} rows a call",
+              file=sys.stderr, flush=True)
+        return n_f, n_b
+
+    mod._compute_qk_matmul = g["_compute_qk_matmul"]
+    mod._compute_dma_batch_params = patched_bp
+    try:
+        yield
+    finally:
+        mod._compute_qk_matmul = orig_fn
+        mod._compute_dma_batch_params = orig_bp
+
+
 def maybe():
     stack = contextlib.ExitStack()
+    if kgat_mode():
+        stack.enter_context(kgat())
     if iota_early_enabled():
         stack.enter_context(iota_early())
     if pe_k_transpose_enabled():
