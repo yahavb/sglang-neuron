@@ -776,19 +776,18 @@ def moe_lowc_bf16(x, gamma, router_w, w_all, eps=1e-6, fp8_gu_scale=None, fp8_dn
     def gate_up(wb, ns, ps):
         if mx:
             xq_, xs_ = xmx
-            WC4 = WC // MXQ
             wq = wb.view(nl.float8_e4m3fn_x4)
             wsc = wb.view(nl.uint8)
             NTB = H // MX_KC
             for t in range(NTB):
-                for jj in range(-(-ns // CT)):
-                    m = min(CT, ns - CT * jj)
+                # one matmul a slot (the moving operand must be one contiguous run: a slot's W columns of block t)
+                for k in range(ns):
+                    jj, c = k // CT, k % CT
                     nisa.nc_matmul_mx(
-                        dst=ps[:, jj, 0 : m * W], stationary=xq_[:, t, :],
-                        moving=wq.ap(pattern=[[TMAX * WC4, P], [WC4, m], [1, W]], offset=CT * jj * WC4 + t * W),
+                        dst=ps[:, jj, c * W : (c + 1) * W], stationary=xq_[:, t, :],
+                        moving=wq[:, k, t * W : (t + 1) * W],
                         stationary_scale=xs_[:, t, :],
-                        moving_scale=wsc.ap(pattern=[[TMAX * WC, P], [WC, m], [1, W]],
-                                            offset=CT * jj * WC + GU + H // 2 + t * W),
+                        moving_scale=wsc[:, k, GU + H // 2 + t * W : GU + H // 2 + (t + 1) * W],
                         accumulate=(t > 0))
             return
         if DR:
