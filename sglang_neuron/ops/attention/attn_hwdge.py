@@ -674,8 +674,52 @@ def blk_prep(pre):
         mod._load_and_reshape_active_blk_table = orig
 
 
+def kdma_cap_enabled() -> bool:
+    """QWEN3_VL_MOE_ATTN_KDMA_CAP=<cap>: the cap on how many cache tokens (folds x rows x sub-block length) one
+    indirect DMA transpose of attention_tkg's K load gathers (nkilib: 64 on trn3). At the 2048 bucket, prior split
+    over the LNC, each row is one fold of 128 sub-blocks of 8 tokens a core, so the cap of 64 groups 8 rows a call:
+    16 rows (the 32-row verify) are 2 calls of 2 MB, and 13 rows (prime) are 13 calls of 256 KB, each with its own
+    GpSimd descriptor generation. 128 groups 16 rows (13 when the batch is 13) into one call; 16 or 32 gives 2 or 4
+    rows a call, so QK starts on the first rows sooner. nkilib still holds folds x rows at most 64 descriptors.
+    Exact: the same K values, gathered in different groups."""
+    return _kdma_cap() > 0
+
+
+def _kdma_cap() -> int:
+    try:
+        return int(os.environ.get("QWEN3_VL_MOE_ATTN_KDMA_CAP", "0"))
+    except ValueError:
+        return 0
+
+
+@contextlib.contextmanager
+def kdma_cap():
+    import importlib
+
+    mod = importlib.import_module("nkilib.core.attention.attention_tkg")
+    orig = mod._compute_dma_batch_params
+    cap_k = _kdma_cap()
+
+    def patched(num_folds, bs, granularity, cap, sbm, batching_cap=64):
+        # the K load is the only caller with nkilib's K caps (64 on trn3, 32 on trn2); V passes 128 / 160
+        if cap in (32, 64):
+            n_f, n_b = orig(num_folds, bs, granularity, cap_k, sbm, batching_cap)
+            print(f"KMM attention K gather: cap {cap} -> {cap_k}, folds {num_folds} x bs {bs} -> "
+                  f"{n_f} folds x {n_b} rows a call", file=sys.stderr, flush=True)
+            return n_f, n_b
+        return orig(num_folds, bs, granularity, cap, sbm, batching_cap)
+
+    mod._compute_dma_batch_params = patched
+    try:
+        yield
+    finally:
+        mod._compute_dma_batch_params = orig
+
+
 def maybe():
     stack = contextlib.ExitStack()
+    if kdma_cap_enabled():
+        stack.enter_context(kdma_cap())
     if pe_k_transpose_enabled():
         stack.enter_context(pe_k_transpose())
     if nosplit_enabled():
