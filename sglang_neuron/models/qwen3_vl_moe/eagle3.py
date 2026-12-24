@@ -246,6 +246,16 @@ def num_drafts() -> int:
 # QWEN3_VL_SPEC_DRAFT_KERNEL=0: the head's decode attention in plain torch (default 1: the paged attention kernel)
 KERNEL_ENV = "QWEN3_VL_SPEC_DRAFT_KERNEL"
 K_ROWS_ENV = "QWEN3_VL_SPEC_K_ROWS"
+# QWEN3_VL_SPEC_DRAFT_SELECT=1: the first draft step keeps only each request's accepted row after the head's attention
+# (whose K/V writes cover every row): the attention all-reduce, MLP, its all-reduce, norm, LM head and argmax run on
+# B rows, not B x (k + 2). Default 0: every row through the whole head, then the accepted row picked.
+DRAFT_SELECT_ENV = "QWEN3_VL_SPEC_DRAFT_SELECT"
+
+
+def draft_select() -> bool:
+    return os.environ.get(DRAFT_SELECT_ENV, "0") == "1"
+
+
 K_WIDE_ENV = "QWEN3_VL_SPEC_K_WIDE"
 
 
@@ -483,12 +493,17 @@ class Eagle3Draft(nn.Module):
         del nc
         return out.reshape(B * S, self.q * d) @ self.w_o
 
-    def layer(self, emb, hid, cos, sin, table, slots, positions, S, rank):
-        """One head step over B x S rows: (pre-norm output h2 [R, H], draft token in the target's ids [R])."""
+    def layer(self, emb, hid, cos, sin, table, slots, positions, S, rank, select=None):
+        """One head step over B x S rows: (pre-norm output h2 [R, H], draft token in the target's ids [R]). With
+        ``select`` [n] (flat row indices) the K/V of every row is written but only those rows continue past the
+        attention: R = n."""
         from sglang_neuron.parallel import collectives as nc
 
         x = self.inputs(emb, hid)
-        h = nc.all_reduce(self.group, self.attend(x, cos, sin, table, slots, positions, S)) + hid
+        part = self.attend(x, cos, sin, table, slots, positions, S)
+        if select is not None:
+            part, hid = part.index_select(0, select), hid.index_select(0, select)
+        h = nc.all_reduce(self.group, part) + hid
         m = _rms(h, self.post_norm, self.eps)
         gate, up = (m @ self.w_gu).chunk(2, dim=-1)
         h2 = nc.all_reduce(self.group, (F.silu(gate) * up) @ self.w_down) + h
@@ -627,10 +642,15 @@ class Eagle3Execution(nn.Module):
             rope_positions.dtype)).clamp(min=0)
         dcos, dsin = g.rotary_emb(drope.reshape(-1))
         dslots = verify_slots(table, dpos, page).reshape(-1)
-        h2, tok = dr.layer(emb, hid, dcos, dsin, table, dslots, dpos.reshape(-1), Q + 1, rank)
-        sel = (acc + 1).view(B, 1)
-        d = tok.view(B, Q + 1).gather(1, sel).view(B)
-        h = h2.view(B, Q + 1, H).gather(1, sel.view(B, 1, 1).expand(B, 1, H)).view(B, H)
+        if draft_select():
+            # QWEN3_VL_SPEC_DRAFT_SELECT: past the attention only each request's accepted row (row acc + 1 of its Q + 1)
+            flat = torch.arange(B, device=acc.device, dtype=torch.int64) * (Q + 1) + acc + 1
+            h, d = dr.layer(emb, hid, dcos, dsin, table, dslots, dpos.reshape(-1), Q + 1, rank, select=flat)
+        else:
+            h2, tok = dr.layer(emb, hid, dcos, dsin, table, dslots, dpos.reshape(-1), Q + 1, rank)
+            sel = (acc + 1).view(B, 1)
+            d = tok.view(B, Q + 1).gather(1, sel).view(B)
+            h = h2.view(B, Q + 1, H).gather(1, sel.view(B, 1, 1).expand(B, 1, H)).view(B, H)
         # the carry: the last accepted row's feature (the next step's pending row)
         carried = feat.gather(1, acc.view(B, 1, 1).expand(B, 1, H)).view(B, H)
         dr.carry.index_copy_(0, rows, carried)
