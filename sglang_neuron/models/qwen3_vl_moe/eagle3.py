@@ -256,6 +256,28 @@ def draft_select() -> bool:
     return os.environ.get(DRAFT_SELECT_ENV, "0") == "1"
 
 
+# QWEN3_VL_SPEC_DRAFT_EMBED_LOCAL=1: the chained draft steps embed their draft token from a replicated copy of the
+# target embedding's rows for the draft vocabulary ([draft vocab, H] a rank, read from the target checkpoint at load),
+# not through the vocabulary-sharded embedding and its all-reduce (one shard's row plus zeros: the same values).
+DRAFT_EMBED_LOCAL_ENV = "QWEN3_VL_SPEC_DRAFT_EMBED_LOCAL"
+
+
+def draft_embed_local() -> bool:
+    return os.environ.get(DRAFT_EMBED_LOCAL_ENV, "0") == "1"
+
+
+def _target_embedding_rows(model_dir: str, ids: torch.Tensor) -> torch.Tensor:
+    """Rows ``ids`` of the target checkpoint's token embedding."""
+    from safetensors import safe_open
+
+    idx = os.path.join(model_dir, "model.safetensors.index.json")
+    with open(idx) as f:
+        wm = json.load(f)["weight_map"]
+    key = next(k for k in wm if k.endswith("embed_tokens.weight") and "visual" not in k)
+    with safe_open(os.path.join(model_dir, wm[key]), "pt") as f:
+        return f.get_tensor(key).index_select(0, ids)
+
+
 K_WIDE_ENV = "QWEN3_VL_SPEC_K_WIDE"
 
 
@@ -347,11 +369,16 @@ class Eagle3Draft(nn.Module):
         self.w_down = z(self.I // tp, H)
         self.lm = z(H, self.Vd // tp)
         self.register_buffer("d2t", torch.zeros(self.Vd, dtype=torch.int64), persistent=False)
+        # QWEN3_VL_SPEC_DRAFT_EMBED_LOCAL: [Vd, H], the target embedding at the draft vocabulary (a buffer, as d2t)
+        if draft_embed_local():
+            self.register_buffer("emb_local", torch.zeros(self.Vd, self.H, dtype=DTYPE), persistent=False)
+        else:
+            self.emb_local = None
         # bound by bind(): the draft K/V ([pages, 1, page, d], a target layer's layout) and the carry [CARRY_ROWS, H]
         self.k_cache = self.v_cache = self.carry = None
         self.carry_slots = None  # split serving: each prefill chunk's last row's feature at its slot
 
-    def load(self, rank: int, device) -> None:
+    def load(self, rank: int, device, target_dir: str = "") -> None:
         from safetensors import safe_open
 
         tp = self.group.world_size
@@ -380,6 +407,12 @@ class Eagle3Draft(nn.Module):
                 raise ValueError(f"{DRAFT_ENV}: {name} is {tuple(value.shape)}, the head wants {tuple(p.shape)}")
             p.data = value.to(DTYPE).contiguous().to(device)
         self.d2t = g("d2t").to(torch.int64).to(device)
+        if draft_embed_local():
+            if not target_dir:
+                raise ValueError(f"{DRAFT_EMBED_LOCAL_ENV}=1 needs the target checkpoint's directory")
+            d2t = g("d2t").to(torch.int64)
+            ids = torch.arange(self.Vd, dtype=torch.int64) + d2t
+            self.emb_local = _target_embedding_rows(target_dir, ids).to(DTYPE).contiguous().to(device)
         logger.info("EAGLE-3 draft head from %s on rank %d: %d query heads, KV head %d, k = %d", self.path, rank, q, kvh,
                     num_drafts())
 
@@ -493,7 +526,7 @@ class Eagle3Draft(nn.Module):
         del nc
         return out.reshape(B * S, self.q * d) @ self.w_o
 
-    def layer(self, emb, hid, cos, sin, table, slots, positions, S, rank, select=None):
+    def layer(self, emb, hid, cos, sin, table, slots, positions, S, rank, select=None, draft_ids=False):
         """One head step over B x S rows: (pre-norm output h2 [R, H], draft token in the target's ids [R]). With
         ``select`` [n] (flat row indices) the K/V of every row is written but only those rows continue past the
         attention: R = n."""
@@ -508,10 +541,13 @@ class Eagle3Draft(nn.Module):
         gate, up = (m @ self.w_gu).chunk(2, dim=-1)
         h2 = nc.all_reduce(self.group, (F.silu(gate) * up) @ self.w_down) + h
         logits = (_rms(h2, self.norm, self.eps) @ self.lm).float()                                   # [R, Vd / tp]
+        if draft_ids:  # (h2, target ids, draft-vocabulary ids)
+            return (h2,) + self.argmax(logits, rank, draft_ids=True)
         return h2, self.argmax(logits, rank)
 
-    def argmax(self, logits, rank):
-        """The global draft argmax of each row's vocabulary shard (ties: the smallest id), mapped to target ids."""
+    def argmax(self, logits, rank, draft_ids=False):
+        """The global draft argmax of each row's vocabulary shard (ties: the smallest id), mapped to target ids; with
+        ``draft_ids``: (target ids, draft-vocabulary ids)."""
         from sglang_neuron.parallel import collectives as nc
 
         width = logits.shape[-1]
@@ -521,6 +557,8 @@ class Eagle3Draft(nn.Module):
         allg = nc.all_gather(self.group, both.unsqueeze(0), dim=0)                                   # [tp, R, 2]
         best = allg[..., 0].argmax(0)                                                                 # [R]
         tok = allg[..., 1].gather(0, best.unsqueeze(0))[0].to(torch.int64)
+        if draft_ids:
+            return tok + self.d2t.index_select(0, tok), tok
         return tok + self.d2t.index_select(0, tok)
 
 
@@ -642,15 +680,21 @@ class Eagle3Execution(nn.Module):
             rope_positions.dtype)).clamp(min=0)
         dcos, dsin = g.rotary_emb(drope.reshape(-1))
         dslots = verify_slots(table, dpos, page).reshape(-1)
+        local = draft_embed_local() and k > 1
         if draft_select():
             # QWEN3_VL_SPEC_DRAFT_SELECT: past the attention only each request's accepted row (row acc + 1 of its Q + 1)
             flat = torch.arange(B, device=acc.device, dtype=torch.int64) * (Q + 1) + acc + 1
-            h, d = dr.layer(emb, hid, dcos, dsin, table, dslots, dpos.reshape(-1), Q + 1, rank, select=flat)
+            got = dr.layer(emb, hid, dcos, dsin, table, dslots, dpos.reshape(-1), Q + 1, rank, select=flat,
+                           draft_ids=local)
+            h, d = got[0], got[1]
+            dd = got[2] if local else None
         else:
-            h2, tok = dr.layer(emb, hid, dcos, dsin, table, dslots, dpos.reshape(-1), Q + 1, rank)
+            got = dr.layer(emb, hid, dcos, dsin, table, dslots, dpos.reshape(-1), Q + 1, rank, draft_ids=local)
+            h2, tok = got[0], got[1]
             sel = (acc + 1).view(B, 1)
             d = tok.view(B, Q + 1).gather(1, sel).view(B)
             h = h2.view(B, Q + 1, H).gather(1, sel.view(B, 1, 1).expand(B, 1, H)).view(B, H)
+            dd = got[2].view(B, Q + 1).gather(1, sel).view(B) if local else None
         # the carry: the last accepted row's feature (the next step's pending row)
         carried = feat.gather(1, acc.view(B, 1, 1).expand(B, 1, H)).view(B, H)
         dr.carry.index_copy_(0, rows, carried)
@@ -660,8 +704,13 @@ class Eagle3Execution(nn.Module):
             crope = cp if rope_positions is None else rope_positions + acc.to(rope_positions.dtype) + i
             ccos, csin = g.rotary_emb(crope)
             cslots = verify_slots(table, cp.view(B, 1), page).reshape(-1)
-            h, d = dr.layer(g.embed_tokens(d, scatter_tokens=False, rank=rank), h, ccos, csin, table, cslots, cp, 1,
-                            rank)
+            if local:
+                # QWEN3_VL_SPEC_DRAFT_EMBED_LOCAL: the draft token's embedding from the replicated draft-vocabulary rows
+                h, d, dd = dr.layer(dr.emb_local.index_select(0, dd), h, ccos, csin, table, cslots, cp, 1, rank,
+                                    draft_ids=True)
+            else:
+                h, d = dr.layer(g.embed_tokens(d, scatter_tokens=False, rank=rank), h, ccos, csin, table, cslots, cp,
+                                1, rank)
             out.append(d)
         nxt = torch.stack(out, 1)
         pad = torch.full((B, width - Q), -1, dtype=torch.int64, device=t.device)

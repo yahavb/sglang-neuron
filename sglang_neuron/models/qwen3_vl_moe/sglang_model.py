@@ -1501,7 +1501,8 @@ class Qwen3VLMoeForConditionalGeneration(Qwen3MoeForCausalLM):
         if self.spec_draft is not None:
             from sglang_neuron.model_executor.runtime_init import neuron_device
 
-            self.spec_draft.load(groups.get_neuron_attn_tp_group().rank_in_group, neuron_device())
+            self.spec_draft.load(groups.get_neuron_attn_tp_group().rank_in_group, neuron_device(),
+                                 getattr(self.hf_config, "_name_or_path", ""))
 
     def bind_kv_cache(self, pool):
         super().bind_kv_cache(pool)
