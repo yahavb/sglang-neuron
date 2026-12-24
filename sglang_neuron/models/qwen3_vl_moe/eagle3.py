@@ -266,6 +266,26 @@ def draft_embed_local() -> bool:
     return os.environ.get(DRAFT_EMBED_LOCAL_ENV, "0") == "1"
 
 
+# QWEN3_VL_SPEC_CARRY_DENSE=1: the step's carry write (each request's last accepted feature into its carry row) as one
+# dense rewrite of the carry (a one-hot matmul and a select) instead of the row scatter, whose indirect DMAs (eight a
+# write, ~12 us apart) ran last in the step. Exact: each written row is 1 x its value in fp32; duplicate rows (padding
+# rows on the scratch row) keep their first value.
+CARRY_DENSE_ENV = "QWEN3_VL_SPEC_CARRY_DENSE"
+
+
+def carry_dense() -> bool:
+    return os.environ.get(CARRY_DENSE_ENV, "0") == "1"
+
+
+def dense_rows_write(buf: torch.Tensor, rows: torch.Tensor, vals: torch.Tensor) -> None:
+    """buf[rows] = vals for buf [N, H], rows [B], vals [B, H], as a whole-buffer rewrite (no scatter)."""
+    n = buf.shape[0]
+    hit = rows.to(torch.int64).view(-1, 1) == torch.arange(n, device=buf.device, dtype=torch.int64).view(1, -1)
+    first = hit & (torch.cumsum(hit.to(torch.int32), 0) == 1)                                       # [B, N]
+    new = (first.to(vals.dtype).t() @ vals.to(buf.dtype)).to(buf.dtype)                             # [N, H]
+    buf.copy_(torch.where(first.any(0).view(n, 1), new, buf))
+
+
 def _target_embedding_rows(model_dir: str, ids: torch.Tensor) -> torch.Tensor:
     """Rows ``ids`` of the target checkpoint's token embedding."""
     from safetensors import safe_open
@@ -697,7 +717,10 @@ class Eagle3Execution(nn.Module):
             dd = got[2].view(B, Q + 1).gather(1, sel).view(B) if local else None
         # the carry: the last accepted row's feature (the next step's pending row)
         carried = feat.gather(1, acc.view(B, 1, 1).expand(B, 1, H)).view(B, H)
-        dr.carry.index_copy_(0, rows, carried)
+        if carry_dense():
+            dense_rows_write(dr.carry, rows, carried)
+        else:
+            dr.carry.index_copy_(0, rows, carried)
         out = [d]
         for i in range(1, k):
             cp = positions + acc.to(positions.dtype) + i
