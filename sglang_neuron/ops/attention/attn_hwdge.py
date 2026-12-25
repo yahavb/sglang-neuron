@@ -950,6 +950,75 @@ def qkv_no_shard():
         print(f"KMM attention norm + QKV whole on each core: {dict(calls)}", file=sys.stderr, flush=True)
 
 
+def kgat_after_x_enabled() -> bool:
+    """QWEN3_VL_MOE_ATTN_KGAT_AFTER_X=1: the decode attention's K gather-transposes (attention_tkg's indirect
+    dma_transpose, issued from GpSimd) are scheduled after the input norm's x load (a schedule-only dependency: issue
+    order, no hardware wait).
+    Why: in the 39-row (13 x 3) serving profile the K gathers wait only for the previous all-reduce, so the scheduler
+    puts five of them (~1.35 us each) on the in-order GpSimd queue ahead of the core barrier of the graph's residual
+    add (model.py add -> this kernel). The x load waits for that barrier, which runs ~5 us late (6.4-7.2 us into the
+    layer, the add's DMA done at ~2), and the norm starts at ~13.6. Exact: the same instructions in another order."""
+    return os.environ.get("QWEN3_VL_MOE_ATTN_KGAT_AFTER_X", "0") == "1"
+
+
+class _NisaRecordXLoad:
+    """norm_tkg_utils' nisa while the attention kernel traces: keeps the instruction of each x load."""
+
+    _FUNCS = ("load_input_to_sbuf", "contiguous_load_transpose")
+
+    def __init__(self, nisa, loads):
+        self._nisa, self._loads = nisa, loads
+
+    def __getattr__(self, name):
+        return getattr(self._nisa, name)
+
+    def dma_copy(self, *args, **kwargs):
+        ins = self._nisa.dma_copy(*args, **kwargs)
+        if sys._getframe(1).f_code.co_name in self._FUNCS and ins is not None:
+            self._loads.append(ins)
+        return ins
+
+
+class _NisaKAfterX:
+    """attention_tkg's nisa while the attention kernel traces: each K gather-transpose of _compute_qk_matmul gets a
+    schedule-only dependency on the last x load. Only dma_transpose is wrapped; every other call (dma_copy included,
+    whose caller another proxy may inspect) goes straight through."""
+
+    def __init__(self, nisa, loads, used):
+        self._nisa, self._loads, self._used = nisa, loads, used
+
+    def __getattr__(self, name):
+        return getattr(self._nisa, name)
+
+    def dma_transpose(self, *args, **kwargs):
+        ins = self._nisa.dma_transpose(*args, **kwargs)
+        if sys._getframe(1).f_code.co_name == "_compute_qk_matmul" and self._loads and ins is not None:
+            import nki.isa as real
+
+            ins.depends_on(self._loads[-1], kind=real.dependency.schedule)
+            self._used["k gather after x load"] += 1
+        return ins
+
+
+@contextlib.contextmanager
+def kgat_after_x():
+    import importlib
+
+    norm_mod = importlib.import_module("nkilib.core.subkernels.norm_tkg_utils")
+    att_mod = importlib.import_module("nkilib.core.attention.attention_tkg")
+    loads, used = [], collections.Counter()
+    saved = [(norm_mod, norm_mod.nisa), (att_mod, att_mod.nisa)]
+    norm_mod.nisa = _NisaRecordXLoad(norm_mod.nisa, loads)
+    att_mod.nisa = _NisaKAfterX(att_mod.nisa, loads, used)
+    try:
+        yield
+    finally:
+        for m, orig in saved:
+            m.nisa = orig
+        print(f"KMM attention K gather after x load: {len(loads)} x load(s) seen, {dict(used)}", file=sys.stderr,
+              flush=True)
+
+
 def maybe():
     stack = contextlib.ExitStack()
     if qkv_noshard_enabled():
@@ -976,4 +1045,6 @@ def maybe():
         stack.enter_context(rsqrt_pool())
     if small_loads_enabled():
         stack.enter_context(small_loads_on_scalar())
+    if kgat_after_x_enabled():
+        stack.enter_context(kgat_after_x())
     return stack
