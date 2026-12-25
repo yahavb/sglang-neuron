@@ -94,6 +94,16 @@ early, instead of on GpSimd behind the weight-prefetch DMAs) adds a little at on
 137.3; 6 and 13 streams unchanged within noise (text 102.0 / 593, 86.4 / 1066; image 93.5 / 505, 75.8 / 839; clip
 88.0 / 448, 68.9 / 704). Its other attention patches do not help here: HWDGE and QKV_ICOL are slower, SMALL_ACT and
 PE_KT change nothing.
+`MUSE_GLIMMER_HS_OPROJ=1` (opt-in, with `MUSE_GLIMMER_TKG_HEADSPLIT` and `MUSE_GLIMMER_NORM_ADD`; one-row decode
+graphs) moves the attention's output gate and o_proj into the head-split kernel. Each core applies its own query head's
+gate, sigmoid(x @ G_s) rounded to bf16 as in eager, and o_proj over every column, right after its attention. The two
+cores add their fp32 partials in the kernel (an SBUF-to-SBUF exchange of half a row) and store the rank's one row for
+the all-reduce. This removes the wait between the kernel's end and the graph's gate and o_proj (about 15 us a layer).
+It needs two load-time parameters a layer (~3.4 MB a rank). Device step 7.21 -> 6.43 ms. 13-sequence server with all
+the flags above, per stream / total (head-split alone in brackets): text 1 stream 154.9 (137.4), 6 streams
+103.0 / 597 (102.1 / 594), 13 streams 87.3 / 1078 (86.8 / 1073); image 149.2 (136.0), 94.1 / 507 (93.4 / 505),
+75.9 / 838 (75.6 / 836); clip 147.6 (135.2), 88.5 / 447 (87.7 / 447), 68.9 / 702 (68.7 / 703). The 6- and 13-row
+graphs keep the graph's o_proj.
 
 `MUSE_GLIMMER_PREFILL_BUCKETS=128,512` (opt-in) adds prefill graphs below the chunk, so a short prompt does not run
 padded to the chunk's graph: text first token 0.099 -> 0.053 s at one stream. The answers stay correct but are no
