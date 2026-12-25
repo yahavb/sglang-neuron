@@ -573,59 +573,94 @@ class DirectSubmit:
     # SGLANG_NEURON_DIRECT_SUBMIT_LEAN=1: a direct step's executor call without the per-input Python passes
     def _lean_bind(self, flat: list) -> bool:
         """After the first direct step's executor call (torch-neuronx's own path, through executor_cache): whether the
-        next direct steps take ``_lean_call``. It needs an executor with no FX input/output mutations, no relayout, no
-        device restore and no tensor dump, and every template input prepared as itself by that call."""
+        next direct steps take ``_lean_call``, and its NEFF input list. The executor's FX input mutations are applied
+        once to the call's positions: a removed input is dropped, ShardIndexInjection's added constant (a new device
+        scalar every call on the full path) is made once, and every other input is a caller position, whose prepared
+        tensor is executor_cache's for the template and is prepared per step for a slot. Refused (logged) for another
+        added input, a relayout, a device restore, a tensor dump, or a template input without a cached preparation."""
         import os
 
         if os.environ.get(LEAN_ENV, "0") != "1":
             return False
+        import torch
+        from torch_neuronx.neuron_dynamo_backend.fx.io_mutation import MutationKind, apply_input_mutations
+
         ex = self._executor
+        dev = f"neuron:{torch.neuron.current_device()}"
         cache = ex.__dict__.get("_sgn_prepared")
+        added = [m.transform_key for pm in ex.pass_mutations for m in pm.input_mutations if m.kind == MutationKind.ADD]
         why = ("executor_cache is not installed" if not executor_cache._installed
-               else "the executor has FX input/output mutations" if ex.pass_mutations
+               else f"the executor adds inputs other than the shard index ({added})"
+               if any(k != "shard_index" for k in added)
                else "the executor relayouts weights" if ex.wlo_transforms
                else "the executor restores the input device" if ex.retain_device
                else "the executor dumps tensors" if ex._tensor_dumper is not None
-               else "the executor's input preparations are not cached" if cache is None or len(cache) != len(flat)
                else "")
-        if not why:
-            slots = set(self._positions)
-            bad = next((i for i, (inp, entry) in enumerate(zip(flat, cache)) if i not in slots and (
-                entry is None or entry[0] is not inp or entry[1] is not inp)), None)
-            if bad is not None:
-                why = f"template input {bad} is not prepared as itself"
+        layout = [] if why else apply_input_mutations([_CallerInput(i) for i in range(len(flat))],
+                                                     ex.pass_mutations, dev)
+        if not why and (cache is None or len(cache) != len(layout) or len(layout) != len(ex.io_spec.inputs)):
+            why = "the executor's input preparations are not cached for its NEFF inputs"
+        slots, prepared = set(self._positions), []
+        aliased = set((ex.alias_buffer_map or {}).values())
+        lean_slots = []
+        for j, v in enumerate(layout):
+            if why:
+                break
+            if isinstance(v, _CallerInput):
+                if v.i in slots:
+                    lean_slots.append((j, v.i))
+                    prepared.append(None)
+                    continue
+                entry = cache[j]
+                if entry is None or entry[0] is not flat[v.i]:
+                    why = f"template input {v.i} (NEFF input {j}) has no cached preparation"
+                prepared.append(None if why else entry[1])
+            elif isinstance(v, torch.Tensor) and j not in aliased:
+                prepared.append(executor_cache._prepare_one(ex, v, j, dev, ex._sgn_no_autocopy))
+            else:
+                why = f"NEFF input {j}, added by the executor, is not a constant tensor"
         if why:
             logger.warning("[neuron] %s: lean direct submit of the %s refused: %s", LEAN_ENV, self._name, why)
             return False
-        import torch
-
-        self._lean_prepared = list(flat)
+        self._lean_prepared = prepared
+        self._lean_slots = tuple(lean_slots)
+        self._lean_device = dev
         self._lean_dtypes = _lean_prepared_dtypes()
-        self._lean_device = f"neuron:{torch.neuron.current_device()}"
-        logger.info("[neuron] %s: lean direct submit of the %s on (%d inputs, %d prepared a step)", LEAN_ENV,
-                    self._name, len(flat), len(self._positions))
+        logger.info("[neuron] %s: lean direct submit of the %s on (%d caller inputs, %d NEFF inputs, %d prepared a "
+                    "step, %d input mutations, %d output mutations)", LEAN_ENV, self._name, len(flat), len(prepared),
+                    len(lean_slots), sum(len(pm.input_mutations) for pm in ex.pass_mutations),
+                    sum(len(pm.output_mutations) for pm in ex.pass_mutations))
         return True
 
     def _lean_call(self, flat: list) -> tuple:
-        """torch-neuronx's Executor.__call__ for a bound direct step (no mutations, so caller and NEFF inputs are one
-        list): only the step's slot inputs are prepared, the template's prepared inputs are the bound objects; the
-        copy-back checks, output allocation, NEFF submit, output casts and aliased writeback are the executor's own."""
+        """torch-neuronx's Executor.__call__ for a bound direct step on ``_lean_bind``'s NEFF input list: only the
+        step's slot inputs are prepared; the copy-back checks, output allocation, NEFF submit, output casts, aliased
+        writeback and output mutations are the executor's own."""
         import torch_neuronx
+        from torch_neuronx.neuron_dynamo_backend.fx.io_mutation import apply_output_mutations
 
         ex = self._executor
         prepared = self._lean_prepared
         dev = self._lean_device
         dtypes = self._lean_dtypes
-        for pos in self._positions:
-            t = flat[pos]
-            prepared[pos] = (t if t.device.type != "cpu" and t.dtype not in dtypes and t.is_contiguous()
-                             else executor_cache._prepare_one(ex, t, pos, dev, ex._sgn_no_autocopy))
+        for j, i in self._lean_slots:
+            t = flat[i]
+            prepared[j] = (t if t.device.type != "cpu" and t.dtype not in dtypes and t.is_contiguous()
+                           else executor_cache._prepare_one(ex, t, j, dev, ex._sgn_no_autocopy))
         ex._validate_copy_back_targets(flat)
-        outs = [ex._allocate_output(i, out, prepared, dev) for i, out in enumerate(ex.io_spec.outputs)]
+        outs = [ex._allocate_output(k, out, prepared, dev) for k, out in enumerate(ex.io_spec.outputs)]
         executor_cache._SUBMITTING.key = ex.cache_key  # what _prepare_inputs announces to the pre-execute hooks
         torch_neuronx._C.execute_compiled_graph(ex.graph_name, ex.cache_key, prepared, outs, ex.has_collectives)
-        tensors = ex._process_outputs(outs)
-        return tuple(ex._writeback_shadowed_aliases(flat, tensors))
+        tensors = ex._writeback_shadowed_aliases(flat, ex._process_outputs(outs))
+        return tuple(apply_output_mutations(tensors, ex.pass_mutations, dev, flat))
+
+
+class _CallerInput:
+    """A caller input's position, as the executor's FX input mutations move it (DirectSubmit._lean_bind)."""
+    __slots__ = ("i",)
+
+    def __init__(self, i: int):
+        self.i = i
 
 
 def shape_key(kwargs: dict) -> tuple:
