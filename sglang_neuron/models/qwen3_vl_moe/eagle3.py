@@ -304,6 +304,20 @@ def fused_draft(x) -> bool:
     return draft_fused.enabled() and can_run_kernel(x)
 
 
+# QWEN3_VL_SPEC_DRAFT_BONUS=1 (default 0): the first draft step's attention, MLP and LM head on each request's bonus
+# row alone (the row after its accepted drafts: its last accepted feature and the target's token there), as the chained
+# steps run: 13 rows at bucket 13, not B x (k + 2), so its embedding and attention all-reduces move 53 KB, not 213 KB,
+# and its attention is the 1-row kernel. The rows before it (the pending row and the verify rows 0..k-1) only need
+# their draft K/V, which ``write_prefix_kv`` writes from the verify's own input embedding (their tokens are the last
+# token and the drafts, equal to the target's tokens up to the accepted ones) before the verify sampler's tokens are
+# known. Rows after the bonus row hold K/V the next step overwrites before anything reads it, as before.
+DRAFT_BONUS_ENV = "QWEN3_VL_SPEC_DRAFT_BONUS"
+
+
+def draft_bonus() -> bool:
+    return os.environ.get(DRAFT_BONUS_ENV, "0") == "1"
+
+
 def _rms(x, w, eps):
     x32 = x.float()
     return (w * (x32 * torch.rsqrt(x32.pow(2).mean(-1, keepdim=True) + eps)).to(x.dtype))
@@ -453,6 +467,13 @@ class Eagle3Draft(nn.Module):
         idx = slots.reshape(-1).to(torch.int64)
         self.k_cache.view(-1, d).index_copy_(0, idx, k.reshape(-1, d).to(self.k_cache.dtype))
         self.v_cache.view(-1, d).index_copy_(0, idx, v.reshape(-1, d).to(self.v_cache.dtype))
+
+    def write_prefix_kv(self, emb, hid, cos, sin, slots):
+        """QWEN3_VL_SPEC_DRAFT_BONUS: the draft K/V of rows (emb, hid) [R, H] at ``slots`` [R], no attention."""
+        d, q = self.d, self.q
+        kv = self.inputs(emb, hid) @ self.w_qkv[:, q * d:]
+        R = kv.shape[0]
+        self.write_kv(rope(kv[:, :d].view(R, 1, d), cos, sin), kv[:, d:].view(R, 1, d), slots)
 
     def attend(self, x, cos, sin, table, slots, positions, S):
         """The head's attention for B requests x S new rows [B * S, 2H] (request-major), at ``positions`` [B * S]
@@ -623,6 +644,7 @@ class Eagle3Execution(nn.Module):
         slots = verify_slots(table, pos.view(B, Q), page).reshape(-1)
         # the verify: Q rows a request through the target, every row's token
         hidden = g.embed_tokens(ids, scatter_tokens=False, rank=rank)
+        verify_emb = hidden
         cos, sin = g.rotary_emb(rope_pos)
         attn = g.layers[0].self_attn
         inputs = paged_verify_inputs(table, slots, pos, Q, q_heads=attn.num_heads, page=page)
@@ -670,6 +692,9 @@ class Eagle3Execution(nn.Module):
                 at = torch.where(seed.view(B), at, torch.zeros_like(at))
             sent = dr.slot_features(at.clamp(min=0))
             pending = torch.where(seed, sent, pending)
+        if draft_bonus():
+            return self._draft_bonus(g, dr, B, Q, k, H, width, st, acc, t, bonus, feat, pending, verify_emb, rows,
+                                     positions, rope_positions, table, page, rank, picked)
         hid = torch.cat([pending.view(B, 1, H), feat], 1).reshape(-1, H)
         emb_ids = torch.cat([input_ids.to(torch.int64).view(B, 1), t], 1).reshape(-1)
         emb = g.embed_tokens(emb_ids, scatter_tokens=False, rank=rank)
@@ -711,6 +736,41 @@ class Eagle3Execution(nn.Module):
         # The step's in-place updates of state it also reads (the step state, the carry) are graph outputs too: with
         # the in-place write as their only use, the decode's state update did not land (every step re-read the
         # prefill's state). spec_debug: each row's state in and out [B, 2, STATE_COLUMNS + k] (QWEN3_VL_SPEC_DEBUG)
+        dbg = torch.stack([st, new[:, :STATE_COLUMNS + k]], 1).to(torch.int32)
+        return {"token_ids": tokens.to(torch.int32), "logprobs": picked["logprobs"].view(B, Q)[:, 0],
+                "spec_accept": acc.to(torch.int32), "spec_debug": dbg, "spec_carry_rows": carried}
+
+
+    def _draft_bonus(self, g, dr, B, Q, k, H, width, st, acc, t, bonus, feat, pending, verify_emb, rows, positions,
+                     rope_positions, table, page, rank, picked):
+        """QWEN3_VL_SPEC_DRAFT_BONUS: the prefix rows' draft K/V, then k chained 1-row draft steps from each request's
+        bonus row (position L - 1 + acc: its last accepted feature, the target's token there)."""
+        # the prefix rows: the pending row and verify rows 0..k-1, at positions L - 2 .. L - 2 + k
+        pstep = torch.arange(Q, device=positions.device, dtype=positions.dtype) - 1
+        ppos = (positions.view(B, 1) + pstep.view(1, Q)).clamp(min=0)
+        prope = ppos if rope_positions is None else (rope_positions.view(B, 1) + pstep.view(1, Q).to(
+            rope_positions.dtype)).clamp(min=0)
+        pcos, psin = g.rotary_emb(prope.reshape(-1))
+        phid = torch.cat([pending.view(B, 1, H), feat[:, :k]], 1).reshape(-1, H)
+        dr.write_prefix_kv(verify_emb, phid, pcos, psin, verify_slots(table, ppos, page).reshape(-1))
+        # the carry: the last accepted row's feature (the next step's pending row, and this step's bonus row's)
+        carried = feat.gather(1, acc.view(B, 1, 1).expand(B, 1, H)).view(B, H)
+        dr.carry.index_copy_(0, rows, carried)
+        out, d, h = [], bonus, carried
+        for i in range(k):
+            cp = positions + acc.to(positions.dtype) + i
+            crope = cp if rope_positions is None else rope_positions + acc.to(rope_positions.dtype) + i
+            ccos, csin = g.rotary_emb(crope)
+            cslots = verify_slots(table, cp.view(B, 1), page).reshape(-1)
+            h, d = dr.layer(g.embed_tokens(d, scatter_tokens=False, rank=rank), h, ccos, csin, table, cslots, cp, 1,
+                            rank, want_h2=i < k - 1)
+            out.append(d)
+        nxt = torch.stack(out, 1)
+        pad = torch.full((B, width - Q), -1, dtype=torch.int64, device=t.device)
+        new = torch.cat([(st[:, 0] + acc + 1).view(B, 1), bonus.view(B, 1), nxt, pad], 1)
+        dr.state.index_copy_(0, rows, new.to(dr.state.dtype))
+        col = torch.arange(Q, device=t.device).view(1, Q)
+        tokens = torch.cat([torch.where(col <= acc.view(B, 1), t, torch.full_like(t, -1)), pad], 1)
         dbg = torch.stack([st, new[:, :STATE_COLUMNS + k]], 1).to(torch.int32)
         return {"token_ids": tokens.to(torch.int32), "logprobs": picked["logprobs"].view(B, Q)[:, 0],
                 "spec_accept": acc.to(torch.int32), "spec_debug": dbg, "spec_carry_rows": carried}
