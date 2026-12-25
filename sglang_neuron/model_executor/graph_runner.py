@@ -558,7 +558,10 @@ class NeuronModelRuntime:
             # from the last stage's relay and the others embed nothing. A pipelined aggregated server relays no tokens:
             # SGLang's PP loop hands them to every stage on the host
             stage_role = None if not self.pp_token_relay else "first" if self.pp_is_first_stage else "other"
-            async_execution.configure(self.decode_token_width, inline_results=role == "decode" and not self.pp_active,
+            # SGLANG_NEURON_INLINE_RESULTS=1 (default off): an aggregated server reads its results inline too, so a
+            # grammar step, which waits for the previous step's tokens, takes them without the copy thread's hop
+            inline = role == "decode" or (role != "prefill" and os.environ.get("SGLANG_NEURON_INLINE_RESULTS", "0") == "1")
+            async_execution.configure(self.decode_token_width, inline_results=inline and not self.pp_active,
                                       pp=stage_role, host_ids=self.async_execution and self.host_input_ids)
         # every rank of the engine agrees on the contract's digest (models/contract.py) before it builds a graph, so a
         # rank that resolved another layout or model setting (NeuronModel.fleet_digest) fails here instead of desyncing

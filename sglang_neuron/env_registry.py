@@ -107,6 +107,9 @@ KNOBS: dict = {
     "SGLANG_NEURON_DECODE_DIRECT_SUBMIT": CONFIG,
     # opt-in: a direct step prepares only its slot inputs and calls the executor's parts itself (backend.direct_submit)
     "SGLANG_NEURON_DIRECT_SUBMIT_LEAN": CONFIG,
+    # opt-in: an aggregated server reads each step's result on the scheduler thread, not the copy thread
+    # (model_executor.graph_runner, model_executor.async_execution)
+    "SGLANG_NEURON_INLINE_RESULTS": CONFIG,
     # opt-in: torch's intra-op thread count in each rank process, 2 when unset (model_executor.runtime_init)
     "SGLANG_NEURON_SCHED_TORCH_THREADS": CONFIG,
     # up to K whole-chunk requests in one prefill forward (prefill_pack)
