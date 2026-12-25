@@ -957,8 +957,15 @@ def kgat_after_x_enabled() -> bool:
     Why: in the 39-row (13 x 3) serving profile the K gathers wait only for the previous all-reduce, so the scheduler
     puts five of them (~1.35 us each) on the in-order GpSimd queue ahead of the core barrier of the graph's residual
     add (model.py add -> this kernel). The x load waits for that barrier, which runs ~5 us late (6.4-7.2 us into the
-    layer, the add's DMA done at ~2), and the norm starts at ~13.6. Exact: the same instructions in another order."""
-    return os.environ.get("QWEN3_VL_MOE_ATTN_KGAT_AFTER_X", "0") == "1"
+    layer, the add's DMA done at ~2), and the norm starts at ~13.6. Exact: the same instructions in another order.
+    =2 also schedules the V gather (the dma_copy of _compute_pv_matmul_and_store) after the last K gather: with the K
+    gathers held behind the x load, the scheduler puts the V gather (~3.3 us of GpSimd) ahead of them, and QK then
+    waits for K (39-row serving profile: K gathers 6.5-24.7 us, QK to 27.6)."""
+    return os.environ.get("QWEN3_VL_MOE_ATTN_KGAT_AFTER_X", "0") in ("1", "2")
+
+
+def v_after_k_enabled() -> bool:
+    return os.environ.get("QWEN3_VL_MOE_ATTN_KGAT_AFTER_X", "0") == "2"
 
 
 class _NisaRecordXLoad:
@@ -984,11 +991,24 @@ class _NisaKAfterX:
     schedule-only dependency on the last x load. Only dma_transpose is wrapped; every other call (dma_copy included,
     whose caller another proxy may inspect) goes straight through."""
 
-    def __init__(self, nisa, loads, used):
-        self._nisa, self._loads, self._used = nisa, loads, used
+    def __init__(self, nisa, loads, used, v_after_k=False):
+        self._nisa, self._loads, self._used, self._v_after_k, self._kgat = nisa, loads, used, v_after_k, []
 
     def __getattr__(self, name):
+        # the V loads (dma_copy from _compute_pv_matmul_and_store) go through _v_dma_copy; any other caller gets the
+        # wrapped module's own dma_copy, so a proxy below that reads its caller's name still sees the real caller
+        if name == "dma_copy" and self._v_after_k and sys._getframe(1).f_code.co_name == "_compute_pv_matmul_and_store":
+            return self._v_dma_copy
         return getattr(self._nisa, name)
+
+    def _v_dma_copy(self, *args, **kwargs):
+        ins = self._nisa.dma_copy(*args, **kwargs)
+        if self._kgat and ins is not None:
+            import nki.isa as real
+
+            ins.depends_on(self._kgat[-1], kind=real.dependency.schedule)
+            self._used["v load after last k gather"] += 1
+        return ins
 
     def dma_transpose(self, *args, **kwargs):
         ins = self._nisa.dma_transpose(*args, **kwargs)
@@ -996,6 +1016,7 @@ class _NisaKAfterX:
             import nki.isa as real
 
             ins.depends_on(self._loads[-1], kind=real.dependency.schedule)
+            self._kgat.append(ins)
             self._used["k gather after x load"] += 1
         return ins
 
@@ -1009,7 +1030,7 @@ def kgat_after_x():
     loads, used = [], collections.Counter()
     saved = [(norm_mod, norm_mod.nisa), (att_mod, att_mod.nisa)]
     norm_mod.nisa = _NisaRecordXLoad(norm_mod.nisa, loads)
-    att_mod.nisa = _NisaKAfterX(att_mod.nisa, loads, used)
+    att_mod.nisa = _NisaKAfterX(att_mod.nisa, loads, used, v_after_k_enabled())
     try:
         yield
     finally:
