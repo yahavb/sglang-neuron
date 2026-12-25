@@ -104,6 +104,17 @@ the flags above, per stream / total (head-split alone in brackets): text 1 strea
 103.0 / 597 (102.1 / 594), 13 streams 87.3 / 1078 (86.8 / 1073); image 149.2 (136.0), 94.1 / 507 (93.4 / 505),
 75.9 / 838 (75.6 / 836); clip 147.6 (135.2), 88.5 / 447 (87.7 / 447), 68.9 / 702 (68.7 / 703). The 6- and 13-row
 graphs keep the graph's o_proj.
+`MUSE_GLIMMER_MLP_KERN=1` (opt-in, with `MUSE_GLIMMER_NORM_ADD` and `MUSE_GLIMMER_MLP_SPLIT`; one-row decode graphs)
+runs the norm-add after the attention all-reduce and the whole MLP as one NKI kernel. Each physical core does the whole
+norm-add, then gate, up, silu(gate) * up and down over its own half of the rank's intermediate columns (the weights
+in their graph layout, no new parameters), and the two cores add their fp32 down partials in the kernel (an
+SBUF-to-SBUF exchange of half a row) before the store for the all-reduce. In the graph the down projection's two
+partials met through an HBM spill and reload that waited behind the weight loads (about 8 us a layer). With it the
+norm-add kernels also load the norm scales and the residual before the all-reduced row. Device step (rank 0, per-layer
+sum) 6.11 -> 5.86 ms. 13-sequence server with all the flags above, per stream / total (HS_OPROJ alone in brackets):
+text 1 stream 159.9 (154.9), 6 streams 103.0 / 598 (103.0 / 597), 13 streams 87.3 / 1078 (87.3 / 1078); image 154.5
+(149.2), 95.2 / 520 (94.1 / 507), 75.9 / 834 (75.9 / 838); clip 153.6 (147.6), 88.6 / 446 (88.5 / 447), 68.9 / 698
+(68.9 / 702). The 6- and 13-row graphs keep the graph's MLP.
 
 `MUSE_GLIMMER_PREFILL_BUCKETS=128,512` (opt-in) adds prefill graphs below the chunk, so a short prompt does not run
 padded to the chunk's graph: text first token 0.099 -> 0.053 s at one stream. The answers stay correct but are no
