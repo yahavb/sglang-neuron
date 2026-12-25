@@ -602,7 +602,7 @@ class DirectSubmit:
             why = "the executor's input preparations are not cached for its NEFF inputs"
         slots, prepared = set(self._positions), []
         aliased = set((ex.alias_buffer_map or {}).values())
-        lean_slots = []
+        lean_slots, kinds = [], {}
         for j, v in enumerate(layout):
             if why:
                 break
@@ -612,9 +612,22 @@ class DirectSubmit:
                     prepared.append(None)
                     continue
                 entry = cache[j]
-                if entry is None or entry[0] is not flat[v.i]:
-                    why = f"template input {v.i} (NEFF input {j}) has no cached preparation"
-                prepared.append(None if why else entry[1])
+                x = flat[v.i]
+                if entry is not None and entry[0] is x:
+                    prepared.append(entry[1])
+                elif isinstance(x, (bool, int, float)) and j not in aliased:
+                    # a Python number: torch-neuronx makes a new device scalar of it on every call; it is immutable,
+                    # so one is made here
+                    prepared.append(executor_cache._prepare_one(ex, x, j, dev, ex._sgn_no_autocopy))
+                    kinds[f"{type(x).__name__} constant"] = kinds.get(f"{type(x).__name__} constant", 0) + 1
+                else:
+                    # prepared as a copy (a host tensor, a non-contiguous or 64-bit-float one): copied every step, as
+                    # on the full path
+                    lean_slots.append((j, v.i))
+                    prepared.append(None)
+                    kind = (f"{type(x).__name__} on {x.device.type} {x.dtype}" if isinstance(x, torch.Tensor)
+                            else type(x).__name__)
+                    kinds[f"copied {kind}"] = kinds.get(f"copied {kind}", 0) + 1
             elif isinstance(v, torch.Tensor) and j not in aliased:
                 prepared.append(executor_cache._prepare_one(ex, v, j, dev, ex._sgn_no_autocopy))
             else:
@@ -626,10 +639,13 @@ class DirectSubmit:
         self._lean_slots = tuple(lean_slots)
         self._lean_device = dev
         self._lean_dtypes = _lean_prepared_dtypes()
+        self._lean_tensor = torch.Tensor
         logger.info("[neuron] %s: lean direct submit of the %s on (%d caller inputs, %d NEFF inputs, %d prepared a "
                     "step, %d input mutations, %d output mutations)", LEAN_ENV, self._name, len(flat), len(prepared),
                     len(lean_slots), sum(len(pm.input_mutations) for pm in ex.pass_mutations),
                     sum(len(pm.output_mutations) for pm in ex.pass_mutations))
+        if kinds:
+            logger.info("[neuron] %s: template inputs without a cached preparation: %s", LEAN_ENV, kinds)
         return True
 
     def _lean_call(self, flat: list) -> tuple:
@@ -643,10 +659,11 @@ class DirectSubmit:
         prepared = self._lean_prepared
         dev = self._lean_device
         dtypes = self._lean_dtypes
+        tensor = self._lean_tensor
         for j, i in self._lean_slots:
             t = flat[i]
-            prepared[j] = (t if t.device.type != "cpu" and t.dtype not in dtypes and t.is_contiguous()
-                           else executor_cache._prepare_one(ex, t, j, dev, ex._sgn_no_autocopy))
+            prepared[j] = (t if type(t) is tensor and t.device.type != "cpu" and t.dtype not in dtypes
+                           and t.is_contiguous() else executor_cache._prepare_one(ex, t, j, dev, ex._sgn_no_autocopy))
         ex._validate_copy_back_targets(flat)
         outs = [ex._allocate_output(k, out, prepared, dev) for k, out in enumerate(ex.io_spec.outputs)]
         executor_cache._SUBMITTING.key = ex.cache_key  # what _prepare_inputs announces to the pre-execute hooks
