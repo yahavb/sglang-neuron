@@ -1553,11 +1553,13 @@ class NeuronModelRuntime:
         # direct submit observes while it binds and in its shadow steps)
         direct = getattr(self, "direct_submit", None) if phase == "decode" else None
         flat = direct.plan(kwargs) if direct is not None else None
+        s1 = time.time_ns() if tr is not None else 0
         # a direct step calls no compiled graph, so it has nothing to recompile
         with DynamicGradMode(), (
             torch.compiler.set_stance("fail_on_recompile") if flat is None else contextlib.nullcontext()
         ):
             device_io.before_launch()
+            s2 = time.time_ns() if tr is not None else 0
             with device_io.pre_execute_scope():
                 if flat is not None:
                     out = (getattr(self, "direct_launch", None) or direct.submit)(flat)
@@ -1565,9 +1567,17 @@ class NeuronModelRuntime:
                     out = direct.full(self.compiled, kwargs)
                 else:
                     out = self.compiled(**kwargs)
+            s3 = time.time_ns() if tr is not None else 0
             launch_event = device_io.after_launch()
         if tr is not None:
-            tr.add("submit", s0, time.time_ns(), phase or "-")
+            s4 = time.time_ns()
+            tr.add("submit", s0, s4, phase or "-")
+            # the submit's parts (host trace only): the direct plan, the in-flight bound, the graph call (executor
+            # and its NEFF enqueue), the launch event
+            tr.add("sub_plan", s0, s1, "d" if flat is not None else "-")
+            tr.add("sub_bound", s1, s2, "-")
+            tr.add("sub_call", s2, s3, "-")
+            tr.add("sub_event", s3, s4, "-")
         if capture is not None:
             capture.after(_output_tensor(out))
         if launch_only:

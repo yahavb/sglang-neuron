@@ -77,14 +77,36 @@ def install() -> None:
     submit = torch_neuronx._C.execute_compiled_graph
 
     def execute_compiled_graph(*args, **kwargs):
+        tr = _host_trace()
+        t0 = time.time_ns() if tr is not None else 0
         if getattr(_STATE, "pre_execute", False):
             for pre in _PRE_EXECUTE:
                 pre()
         wait_uploads()  # after the hooks: the event covers every upload up to the submit
-        return submit(*args, **kwargs)
+        if tr is None:
+            return submit(*args, **kwargs)
+        t1 = time.time_ns()
+        try:
+            return submit(*args, **kwargs)
+        finally:
+            # host trace only: the pre-execute hooks with the upload wait, then torch-neuronx's enqueue of the NEFF
+            tr.add("sub_hooks", t0, t1, "-")
+            tr.add("sub_nrt", t1, time.time_ns(), len(args[2]) if len(args) > 2 else "-")
 
     execute_compiled_graph._sgn_submit = True
     torch_neuronx._C.execute_compiled_graph = execute_compiled_graph
+
+
+_HOST_TRACE = []  # model_executor.host_trace, imported at the first submit
+
+
+def _host_trace():
+    """This rank's host trace (model_executor.host_trace), or None when it is off."""
+    if not _HOST_TRACE:
+        from sglang_neuron.model_executor import host_trace
+
+        _HOST_TRACE.append(host_trace)
+    return _HOST_TRACE[0].trace()
 
 
 def add_pre_execute(hook, *, first: bool = False) -> None:
