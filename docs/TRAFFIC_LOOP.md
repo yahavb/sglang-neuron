@@ -5327,3 +5327,7 @@ Logs: /tmp/trf/joblogs/q3vl-samp39{,b}-logs; scripts beside them.
   ledger ea13230ae4ac639c, inconclusive: the second run was lost to the GRPO node request): valid with the right
   tool 196 vs 197 of 200; cut at 1024 4 vs 3, all token loops; mean 368.5 vs 357.3 tokens. The 400-cap gap (68 vs 44
   cut) mostly closes once answers may finish. One more run per arm decides it.
+- trn2 fallback (node 129, while GRPO holds every trn3 node): FAILED, ledger a3bd2934c39d678b. The fused fp8 MoE
+  decode kernel does not run on trn2 (dynamo fake-tensor error at the first forward on every rank), so the plugin's
+  current stack cannot serve there. trn2 is not a usable fallback for this loop.
+- Loop logs now live on fork branch vision-loop-log; vision (PR 41's head) carries no docs/ (cc88cec).
