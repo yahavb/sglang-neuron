@@ -196,6 +196,22 @@ def grammar_lean() -> bool:
     return value == "1"
 
 
+# QWEN3_VL_SPEC_GRAMMAR_LEAN_LOCAL=1 (default 0; with QWEN3_VL_SPEC_GRAMMAR_LEAN, without ROW_SPLIT): every rank fills
+# every grammar request's verify rows itself, as without the row split, but with the lean fill (each request's draft
+# chain as ints, fill_chain) into a local bitmask instead of SGLang's generate_token_bitmask, whose walk tests and
+# indexes torch scalars. Exact: the same grammar calls in the same order, the same rows. ``check`` (a test): also
+# SGLang's fill of the same rows, compared every step
+GRAMMAR_LEAN_LOCAL_ENV = "QWEN3_VL_SPEC_GRAMMAR_LEAN_LOCAL"
+
+
+def grammar_lean_local() -> bool:
+    return os.environ.get(GRAMMAR_LEAN_LOCAL_ENV, "0") in ("1", "check") and not grammar_row_split()
+
+
+def grammar_lean_local_check() -> bool:
+    return os.environ.get(GRAMMAR_LEAN_LOCAL_ENV, "0") == "check" and not grammar_row_split()
+
+
 def grammar_log_dir() -> str:
     """QWEN3_VL_SPEC_GRAMMAR_LOG=<dir> (test, LEAN path only): each rank appends one row a step for each request it
     fills (step, request row, state L, last token, first draft, how many drafts the grammar took) to

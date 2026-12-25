@@ -887,7 +887,7 @@ class Qwen3VLRuntime(NeuronModelRuntime):
         grammars = getattr(si, "grammars", None) or []
         n, Q = len(req_rows), k + 1
         pending, prev_rows, prev_k = self._spec_last if self._spec_last is not None else (None, [], 0)
-        if eagle3.grammar_lean() and eagle3.grammar_row_split():
+        if eagle3.grammar_lean() and (eagle3.grammar_row_split() or eagle3.grammar_lean_local()):
             if self._note_spec_grammar_lean(si, grammars, md, req_rows, known, ctrl, k, pending, prev_rows, prev_k):
                 return
         drafts = torch.full((n, k), -1, dtype=torch.long)
@@ -948,8 +948,9 @@ class Qwen3VLRuntime(NeuronModelRuntime):
 
     def _note_spec_grammar_lean(self, si, grammars, md, req_rows, known, ctrl, k, pending, prev_rows, prev_k) -> bool:
         """QWEN3_VL_SPEC_GRAMMAR_LEAN=1 under QWEN3_VL_SPEC_GRAMMAR_ROW_SPLIT: _note_spec_grammar's split fill with each
-        request's draft chain as ints (the drafts up to the first missing one) and eagle3.fill_chain. False (nothing
-        done) for a batch without a live grammar, which takes the general path."""
+        request's draft chain as ints (the drafts up to the first missing one) and eagle3.fill_chain; under
+        QWEN3_VL_SPEC_GRAMMAR_LEAN_LOCAL instead, the same fill of every request on this rank into a local bitmask.
+        False (nothing done) for a batch without a live grammar, which takes the general path."""
         from sglang_neuron import grammar_rows
         from sglang_neuron.backend import device_io
         from sglang_neuron.models.qwen3_vl_moe import eagle3
@@ -980,12 +981,6 @@ class Qwen3VLRuntime(NeuronModelRuntime):
                             break
                         chain.append(int(tok))
                     chains[i] = chain
-        shared = getattr(self, "_spec_grammar_rows", None)
-        if shared is None:
-            words = -(-int(si.vocab_size) // 32)
-            most = int(self.buckets.num_seqs_buckets[-1]) * (eagle3.drafts_for(1) + 1)
-            shared = self._spec_grammar_rows = grammar_rows.SharedGrammarRows(
-                self.tp_group.cpu_group, self.tp_rank, self.tp_size, max(64, most), words)
         vocab = si.vocab_size
         logged = [] if glog else None
 
@@ -995,12 +990,34 @@ class Qwen3VLRuntime(NeuronModelRuntime):
                 if logged is not None:
                     logged.append((j, taken))
 
-        md.grammar_bitmask = shared.fill_groups(n * Q, Q, write)
+        if eagle3.grammar_lean_local():
+            # QWEN3_VL_SPEC_GRAMMAR_LEAN_LOCAL: every request here, rows all allowed first (as SGLang's allocation),
+            # in one of two buffers (the mask is sharded and copied before the step after next fills)
+            words = -(-int(vocab) // 32)
+            bufs = self.__dict__.get("_spec_lean_local")
+            if bufs is None or bufs[0].shape[0] < n * Q or bufs[0].shape[1] != words:
+                bufs = self._spec_lean_local = [torch.empty((max(64, n * Q), words), dtype=torch.int32) for _ in
+                                                range(2)]
+                self._spec_lean_local_step = 0
+            self._spec_lean_local_step += 1
+            buf = bufs[self._spec_lean_local_step % 2][:n * Q]
+            buf.fill_(-1)
+            for j in range(n):
+                write(j, buf[j * Q:(j + 1) * Q])
+            md.grammar_bitmask = buf
+        else:
+            shared = getattr(self, "_spec_grammar_rows", None)
+            if shared is None:
+                words = -(-int(si.vocab_size) // 32)
+                most = int(self.buckets.num_seqs_buckets[-1]) * (eagle3.drafts_for(1) + 1)
+                shared = self._spec_grammar_rows = grammar_rows.SharedGrammarRows(
+                    self.tp_group.cpu_group, self.tp_rank, self.tp_size, max(64, most), words)
+            md.grammar_bitmask = shared.fill_groups(n * Q, Q, write)
         if eagle3.grammar_late_mask_check():
             self._spec_late_chains = [list(c) for c in chains]  # (test) the poison dump of the next step reads them
         if logged is not None:
             self._spec_grammar_log(glog, req_rows, prev_rows, states, chains, logged)
-        if eagle3.grammar_row_split_check():
+        if eagle3.grammar_row_split_check() or eagle3.grammar_lean_local_check():
             # (test) SGLang's own fill of the same rows beside the lean split one: the bitmasks must be equal
             import types
             from sglang.srt.speculative.spec_utils import generate_token_bitmask
