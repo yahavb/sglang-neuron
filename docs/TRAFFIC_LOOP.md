@@ -5331,3 +5331,9 @@ Logs: /tmp/trf/joblogs/q3vl-samp39{,b}-logs; scripts beside them.
   decode kernel does not run on trn2 (dynamo fake-tensor error at the first forward on every rank), so the plugin's
   current stack cannot serve there. trn2 is not a usable fallback for this loop.
 - Loop logs now live on fork branch vision-loop-log; vision (PR 41's head) carries no docs/ (cc88cec).
+- Uncapped batched tool answers, runs 2 and 3 (node 59, pod q3vl-batchgate3, ledger 05c2b10d7eadbe87): valid with
+  the right tool, three runs per arm: graphs 1 2 4 8 13 196 / 196 / 199 vs control 197 / 196 / 196 of 200; cut at
+  1024 4 / 4 / 1 vs 3 / 4 / 4 (all token loops); mean tokens 368.5 / 361.4 / 353.3 vs 357.3 / 359.8 / 357.1;
+  0 server errors. PASSES the kill line (candidate not below control's lowest run). The earlier loss at the 400 cap
+  was answers crossing the bench cap, not worse output. Job yaml now recommends LONG_DECODE_BS "1 2 4 8 13" with
+  EAGLE-3 K=2 (qwen3-vl vision 2601786). Logs: /tmp/trf/joblogs/q3vl-batchgate3-logs.
