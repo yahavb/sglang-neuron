@@ -5373,3 +5373,14 @@ Logs: /tmp/trf/joblogs/q3vl-samp39{,b}-logs; scripts beside them.
   flag, so earlier runs that set it before srv.sh did not test it.
 - Next lever: queue the grammar step behind the one in flight (as chat), bound its start by the last time the
   previous step was seen unfinished, and write the mask after that; ranks stay aligned by the device queue.
+- Queued late mask, two designs closed before code (logs q3vl-stepsplit-logs/lq):
+  - Host bound "last seen unfinished" (the pre-e700c6c design): unsafe, the host sees a finish up to ~10 ms late under
+    CPU load, so poisoned steps pass the offset check (5-12 of 13 answers broke under load before the fix).
+  - Device-checked generation word (host writes mask then word; the program flags stale): microtest under 32 busy
+    host loops, 5000 tries a case, new word but old or mixed mask: 39 rows 1239 (separate reads), 0 (mask rows
+    fetched with indices from the word); 12 rows 5000 (separate) and 3870 (word-indexed). The compiler may reload
+    the word or load the whole mask early, so XLA ordering cannot be relied on. Writes: mask 0.04-0.06 ms, word 0.02.
+  - Also needed by any queued design: step N+1 is already queued on N's state when N is found stale, so N+1 must not
+    commit either.
+- What would work: a kernel that loads the word, then the mask, in an order it fixes itself (NKI), and a stale row that
+  commits nothing on the device (0 tokens accepted for that row, like a rejected draft), so no host redo or cascade.
