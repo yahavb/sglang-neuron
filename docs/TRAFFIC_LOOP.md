@@ -5364,3 +5364,12 @@ Logs: /tmp/trf/joblogs/q3vl-samp39{,b}-logs; scripts beside them.
 - Ceiling for the mixed step: the chat step (7.35 ms at 4 requests, 8.5 at 8). Lever: the mask work must overlap the
   device. The fixed late mask (vision e700c6c) measured no gain; next is to trace a late-mask step and find what
   still makes the launch wait.
+- Why the fixed late mask gains little (QWEN3_VL_SPEC_GRAMMAR_LATE_MASK=1, 1 tool + 3 chat at 4 requests, logs
+  q3vl-stepsplit-logs/late): the e700c6c fix polls until the previous graph has finished before launching
+  (sglang_model.py:1377-1378, poll loop 1135-1138), so the step is never queued behind the one in flight. Step 9.79
+  vs 10.05 ms (+3-4% tok/s); device idle 1.6-1.7 vs 2.65-2.75 ms (fill moved off the path; finish notice, submit 0.72
+  and runtime launch remain); but the program grew to 8.2 ms because each rank polls and launches on its own and the
+  first all-reduce waits 0.9 ms for skewed ranks. 0 poison tokens; 24 steps redone of ~6000. Note: srv.sh unsets the
+  flag, so earlier runs that set it before srv.sh did not test it.
+- Next lever: queue the grammar step behind the one in flight (as chat), bound its start by the last time the
+  previous step was seen unfinished, and write the mask after that; ranks stay aligned by the device queue.
