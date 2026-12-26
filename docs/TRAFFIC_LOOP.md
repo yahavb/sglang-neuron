@@ -5337,3 +5337,13 @@ Logs: /tmp/trf/joblogs/q3vl-samp39{,b}-logs; scripts beside them.
   0 server errors. PASSES the kill line (candidate not below control's lowest run). The earlier loss at the 400 cap
   was answers crossing the bench cap, not worse output. Job yaml now recommends LONG_DECODE_BS "1 2 4 8 13" with
   EAGLE-3 K=2 (qwen3-vl vision 2601786). Logs: /tmp/trf/joblogs/q3vl-batchgate3-logs.
+
+## Chat beside tool calls: the grammar cost lands on the whole batch (2026-12-26, node 59, graphs 1 2 4 8 13)
+- Median decode step (ms) by requests, chat only / tool calls only / 1 tool call + rest chat: 1: 5.25 / 7.60;
+  2: 6.06 / 8.69; 3: 7.35 / - / 10.22; 4: 7.36 / 10.16 / 10.08; 6: 8.51 / - / 11.04; 8: 8.51 / 11.39 / 11.12;
+  12-13: 10.03 / 13.05. One tool call in a batch costs every stream +2.4 to +3.0 ms a step: chat beside one tool call
+  is 27% slower at 4 requests and 22% at 8. This is the 9.8 / 11.1 ms seen on the 4 and 8 graphs at the customer load.
+- Chat only, per-stream tok/s: 366 / 320 / 274 / 265 / 229 / 226 / 189 at 1 / 2 / 3 / 4 / 6 / 8 / 13 streams
+  (answers ~110 tokens, eos on). At the customer's ~5 requests a step, chat alone would be ~265-274 tok/s against
+  ~213-221 measured with the mix: the grammar sharing is the largest piece of the chat gap to 285.
+- Ledger: see q3vl-stepsplit row. Logs: /tmp/trf/joblogs/q3vl-stepsplit-logs/ss.
