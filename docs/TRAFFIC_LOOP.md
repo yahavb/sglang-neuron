@@ -5355,3 +5355,12 @@ Logs: /tmp/trf/joblogs/q3vl-samp39{,b}-logs; scripts beside them.
   drafts; not yet profiled. 8 requests: chat 8.49, mixed 11.07 (serial 1.5).
 - Past levers on the serial part are closed (late mask: no gain after its fixes; forward / masked-sampler split:
   program-switch fence). Next: profile the device step chat-only vs 1 tool + 3 chat at 4 requests to name the ~1.3 ms.
+- Device profile, rank 0, 4 steps a case at 4 requests (logs q3vl-stepsplit-logs/prof): one program per step in both
+  cases, the same NEFF, same kernel times: forward 6.21-6.25 vs 6.21-6.59 ms (only the first all-reduce sometimes
+  waits for slower ranks, up to 0.36 ms), LM head 0.146, verify sampler 0.40, draft 0.55; whole program 7.32-7.35 vs
+  7.31-7.70. Device idle between steps 0.001-0.002 vs 2.65-2.75 ms. Correction: the ~1.3 ms "more device time"
+  above is idle time, not device work. The whole +2.7 ms is the device waiting on the host: result seen late,
+  mask fill, submit, hand-off to the runtime (earlier host split: ~0.7 + ~0.6 + ~0.8 + ~0.4-0.6).
+- Ceiling for the mixed step: the chat step (7.35 ms at 4 requests, 8.5 at 8). Lever: the mask work must overlap the
+  device. The fixed late mask (vision e700c6c) measured no gain; next is to trace a late-mask step and find what
+  still makes the launch wait.
