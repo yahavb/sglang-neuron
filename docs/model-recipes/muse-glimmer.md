@@ -120,6 +120,19 @@ text 1 stream 159.9 (154.9), 6 streams 103.0 / 598 (103.0 / 597), 13 streams 87.
 padded to the chunk's graph: text first token 0.099 -> 0.053 s at one stream. The answers stay correct but are no
 longer token for token the 1024-graph ones (the bf16 sums change).
 
+`MUSE_GLIMMER_PREFILL_FRESH=1` (opt-in, with `MUSE_GLIMMER_PREFILL_BUCKETS`) gives every bucket a second prefill graph
+for a prompt with nothing cached yet, which is every prompt with `--disable-radix-cache` up to the chunk. That graph
+reads no prior KV: its block table is one page, instead of the 24 pages the whole-context graph gathers and masks
+before every layer's attention. A prompt that continues a cached one (the second chunk of a long prompt) runs the
+largest bucket's whole-context graph. With `MUSE_GLIMMER_PREFILL_BUCKETS=128,256,384,512,640,768,896` and it, raw
+first token (ms, without -> with): 128 tokens 36.3 -> 28.7, 512 58.6 -> 56.2, 602 78.9 -> 64.4, 1024 99.2 -> 90.8.
+One stream, bench_serving random 512-token prompts, median first token 73.7 ms (vLLM 89.6); 602-token text 72 ms
+(vLLM 78). Warm first token, recipe flags -> with it: text 0.035 -> 0.027 s, image 0.085 -> 0.078, clip 0.153 ->
+0.125; decode per stream unchanged. Random 512-token prompts at 2 / 4 / 8 / 16 streams (`--max-running-requests`
+equal to the streams): 92 / 169 / 257 / 468 ms (vLLM 138 / 221 / 395 / 755). The gate passes: clip 71/72, image
+108/109, text 105/106 tokens match HF eager, each split at a near tie. At 32 streams it is still behind: 2.56 s median first
+token against vLLM's 1.58 s, because each waiting prompt is prefilled in its own forward.
+
 ## What a launch refuses
 
 - image or video input on a `--language-model-only` launch, more than one media request in a prefill, or a media
