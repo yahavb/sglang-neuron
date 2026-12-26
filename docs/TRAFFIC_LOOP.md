@@ -5347,3 +5347,11 @@ Logs: /tmp/trf/joblogs/q3vl-samp39{,b}-logs; scripts beside them.
   (answers ~110 tokens, eos on). At the customer's ~5 requests a step, chat alone would be ~265-274 tok/s against
   ~213-221 measured with the mix: the grammar sharing is the largest piece of the chat gap to 285.
 - Ledger: see q3vl-stepsplit row. Logs: /tmp/trf/joblogs/q3vl-stepsplit-logs/ss.
+- Where the +2.7 ms goes (4 requests, host trace rank 0, sp.py): chat-only steps overlap (step N+1 is submitted while
+  N runs; launch 2.04 = prep 1.11 + submit 0.73 + tail 0.23, then a 4.63 wait for the device; the device sets the
+  7.35 ms). With one tool call the launch waits 6.46 for the previous result, then 0.60 (mask fill and other host
+  work, no separate trace kind) and submit 0.79 run with the device idle: 1.4 ms serial. The rest, ~1.3 ms at 4
+  requests and ~1.1 at 8 (derived: step minus serial), is more device time, likely the masked sampler and grammar
+  drafts; not yet profiled. 8 requests: chat 8.49, mixed 11.07 (serial 1.5).
+- Past levers on the serial part are closed (late mask: no gain after its fixes; forward / masked-sampler split:
+  program-switch fence). Next: profile the device step chat-only vs 1 tool + 3 chat at 4 requests to name the ~1.3 ms.
