@@ -120,18 +120,36 @@ text 1 stream 159.9 (154.9), 6 streams 103.0 / 598 (103.0 / 597), 13 streams 87.
 padded to the chunk's graph: text first token 0.099 -> 0.053 s at one stream. The answers stay correct but are no
 longer token for token the 1024-graph ones (the bf16 sums change).
 
-`MUSE_GLIMMER_PREFILL_FRESH=1` (opt-in, with `MUSE_GLIMMER_PREFILL_BUCKETS`) gives every bucket a second prefill graph
-for a prompt with nothing cached yet, which is every prompt with `--disable-radix-cache` up to the chunk. That graph
-reads no prior KV: its block table is one page, instead of the 24 pages the whole-context graph gathers and masks
-before every layer's attention. A prompt that continues a cached one (the second chunk of a long prompt) runs the
-largest bucket's whole-context graph. With `MUSE_GLIMMER_PREFILL_BUCKETS=128,256,384,512,640,768,896` and it, raw
-first token (ms, without -> with): 128 tokens 36.3 -> 28.7, 512 58.6 -> 56.2, 602 78.9 -> 64.4, 1024 99.2 -> 90.8.
-One stream, bench_serving random 512-token prompts, median first token 73.7 ms (vLLM 89.6); 602-token text 72 ms
-(vLLM 78). Warm first token, recipe flags -> with it: text 0.035 -> 0.027 s, image 0.085 -> 0.078, clip 0.153 ->
-0.125; decode per stream unchanged. Random 512-token prompts at 2 / 4 / 8 / 16 streams (`--max-running-requests`
-equal to the streams): 92 / 169 / 257 / 468 ms (vLLM 138 / 221 / 395 / 755). The gate passes: clip 71/72, image
-108/109, text 105/106 tokens match HF eager, each split at a near tie. At 32 streams it is still behind: 2.56 s median first
-token against vLLM's 1.58 s, because each waiting prompt is prefilled in its own forward.
+`MUSE_GLIMMER_PREFILL_FRESH=2` (opt-in, with `MUSE_GLIMMER_PREFILL_BUCKETS`; plugin 6bbd0ef) gives every bucket a second
+prefill graph for a prompt with nothing cached yet. With `--disable-radix-cache` that is every prompt's first chunk.
+That graph reads no prior KV at all: its attention is causal over the chunk alone. The whole-context graph gathers
+and masks the context's 24 pages before every layer's attention. A later chunk of a prompt longer than the chunk
+runs the chunk's whole-context graph. `MUSE_GLIMMER_PREFILL_FRESH=1` is the earlier form, which still gathers one
+page a layer. That gather's cost grows with the KV pool: with `--max-total-tokens 32768` a 530-token prefill took
+179 ms (64 ms with 16384), and 32 streams read 2.55 s. With `=2` it takes 64.0 ms on either pool.
+
+Tested with `MUSE_GLIMMER_PREFILL_BUCKETS=128,256,384,512,640,768,896 MUSE_GLIMMER_PREFILL_FRESH=2` on one server for
+every stream count: `--max-running-requests 32 --cuda-graph-bs-decode 1 2 4 8 16 32 --max-total-tokens 32768`.
+bench_serving random 512-token prompts (they reach the server as 520-546 tokens), median first token / TPOT, ms, vLLM
+first token in brackets: 1 stream 64.0 / 6.50 (89.6), 2 86.7 / 9.39 (138.0), 4 158.4 / 9.86 (221.1), 8 252.9 / 10.70
+(395.1), 16 453.3 / 13.50 (755), 32 905.9 / 16.77 (1577). One stream, single prompts: 442 tokens 51.6 ms, 512 51.6,
+602 63.6, 1024 88.6; decode 6.6 ms a token.
+With the 13-sequence flags above (`--max-running-requests 13 --cuda-graph-bs-decode 1 6 13`), warm, per stream /
+total tok/s: text 6 streams 103.8 / 609, 13 streams 88.7 / 1113; image 97.5 / 547, 81.5 / 949; clip 94.6 / 515,
+78.9 / 880. Warm first token at 1 / 6 / 13 streams: text 0.031 / 0.063 / 0.112 s, image 0.074 / 0.190 / 0.379, clip
+0.123 / 0.284 / 0.550. One stream decodes text 160.2, image 154.6, clip 153.8 tok/s.
+The gate passes: clip 71/72, image 99/99, text 105/106 tokens match HF eager, each split at a near tie (gaps 0.125 and
+0.062).
+
+`MUSE_GLIMMER_PACK_BUCKETS=1152,1664,2176` with `SGLANG_NEURON_PREFILL_PACK=4` (opt-in) puts up to four waiting text
+first chunks back to back in one forward. It runs the smallest of these graphs that holds them, with block-diagonal
+causal attention and no prior read. Requests with an image or video, or a cached prefix, are not packed. A pack of
+four ~530-token prompts takes 160 ms on the device, 40 ms a prompt against about 52 ms alone. Every member waits for
+the whole forward, so packing on every pass is slower at 8 and 16 streams: 375 and 508 ms. `MUSE_GLIMMER_PACK_MIN_WAITING=8`
+packs only when 8 or more requests wait. With it, on the 32-stream server above: 67.1, 87.2, 157.8, 254.7, 444.1,
+897.9 ms at 1-32 streams, within noise of no packing. A packed reply can differ from the request's reply when run
+alone at an exact tie: in a 12-prompt check, 46 of 48 streams matched token for token. The two that split did so at
+a token where HF eager gives both candidates log-prob -1.118.
 
 ## What a launch refuses
 
